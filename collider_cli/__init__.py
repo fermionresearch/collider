@@ -1,4 +1,4 @@
-"""Fermion Collider: clean, hackable open-source local agent CLI for Neutrino-2."""
+"""Fermion Collider: the open-source agent interface for Neutrino-2."""
 from __future__ import annotations
 
 from .agent import AgentSession, run_agent_session
@@ -14,7 +14,7 @@ from .client import (
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .tools import ToolRegistry, ToolSpec, register_builtin_tools
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "__version__",

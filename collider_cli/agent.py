@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 from .client import ColliderClient
@@ -18,6 +20,12 @@ GREEN = "\033[1;32m"
 YELLOW = "\033[1;33m"
 RED = "\033[1;31m"
 RESET = "\033[0m"
+
+EFFORT_CHOICES = ("none", "low", "medium", "high", "xhigh")
+_EFFORT_ALIASES = {"off": "none", "n": "none", "l": "low", "m": "medium", "h": "high", "x": "xhigh", "max": "xhigh"}
+
+# Seconds within which a second Ctrl-C at the prompt exits.
+CTRL_C_EXIT_WINDOW_S = 2.0
 
 SYSTEM_PROMPT_BASE = (
     "You are Neutrino-2, a local AI assistant developed by Fermion Research, "
@@ -34,6 +42,19 @@ SYSTEM_PROMPT_BASE = (
     "- Prefer read_file before edit_file, keep edits minimal and exact, and verify results with real tool output."
 )
 
+# Chat mode (`collider chat`, `--no-tools`): no tools are sent, so the prompt must not promise any.
+SYSTEM_PROMPT_CHAT = (
+    "You are Neutrino-2, a local AI assistant developed by Fermion Research, "
+    "running locally via Fermion Collider in chat mode.\n"
+    "You are helpful, accurate, and direct.\n\n"
+    "Response style:\n"
+    "- For casual greetings (e.g., 'hi', 'hello'), reply warmly and briefly in one short sentence.\n"
+    "- When asked who you are or who made you, state that you are Neutrino-2 by Fermion Research.\n\n"
+    "In this mode you have no tools: you cannot read files, list directories, or run commands. "
+    "Never write tool calls or function-call JSON. If a request needs files or commands, answer from what "
+    "the user has shared, or tell them to run `collider` (agent mode) so you can use tools."
+)
+
 
 def _use_color(stream=None) -> bool:
     s = stream or sys.stdout
@@ -44,8 +65,24 @@ def _c(code: str, text: str, color: bool) -> str:
     return f"{code}{text}{RESET}" if color else text
 
 
-def build_system_prompt(cwd: Optional[str] = None, custom_prompt: Optional[str] = None) -> str:
-    base = custom_prompt if custom_prompt is not None else SYSTEM_PROMPT_BASE
+def normalize_effort(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    v = str(value).strip().lower()
+    v = _EFFORT_ALIASES.get(v, v)
+    return v if v in EFFORT_CHOICES else None
+
+
+def build_system_prompt(
+    cwd: Optional[str] = None,
+    custom_prompt: Optional[str] = None,
+    *,
+    tools_enabled: bool = True,
+) -> str:
+    if custom_prompt is not None:
+        base = custom_prompt
+    else:
+        base = SYSTEM_PROMPT_BASE if tools_enabled else SYSTEM_PROMPT_CHAT
     cur_dir = cwd or os.getcwd()
     # Dynamic working directory placed strictly at the end for maximum server prefix cache reuse
     return f"{base}\nCurrent working directory: {cur_dir}"
@@ -56,6 +93,8 @@ def _summarize_tool_call(name: str, raw_args: Any) -> str:
         a = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else {})
     except Exception:
         a = {}
+    if not isinstance(a, dict):
+        a = {}
     if name == "terminal":
         cmd = str(a.get("command", ""))
         return f"terminal({cmd[:70]}{'...' if len(cmd) > 70 else ''})"
@@ -64,6 +103,119 @@ def _summarize_tool_call(name: str, raw_args: Any) -> str:
     if "pattern" in a:
         return f"{name}({a['pattern']!r})"
     return f"{name}({json.dumps(a, ensure_ascii=False)[:60]})"
+
+
+# ---------------------------------------------------------------------------
+# Tool calls written into the answer text
+# ---------------------------------------------------------------------------
+# A model sometimes writes a tool call as JSON in its answer instead of the tool-call channel (or the
+# server cannot parse it). Collider holds back answers that start like a tool call, and if the whole
+# answer is one, runs it as a tool call (agent mode) or explains that tools are off (chat mode) instead
+# of printing raw JSON.
+
+_FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*")
+_TOOLISH_KEYS = ("name", "function", "tool_calls", "tool", "tool_name", "type", "arguments", "args")
+
+
+def _strip_fence(s: str) -> str:
+    t = s.lstrip()
+    if t.startswith("```"):
+        t = _FENCE_RE.sub("", t, count=1)
+        if t.rstrip().endswith("```"):
+            t = t.rstrip()[:-3]
+    return t.strip()
+
+
+def _toolish_prefix_state(text: str) -> str:
+    """'hold' while text could still be a tool-call JSON, 'release' once it clearly is not."""
+    t = text.lstrip()
+    if not t:
+        return "hold"
+    if t.startswith("`"):
+        if len(t) < 3:
+            return "hold" if t == "`" * len(t) else "release"
+        if not t.startswith("```"):
+            return "release"
+        first_nl = t.find("\n")
+        lang = (t[3:first_nl] if first_nl != -1 else t[3:]).strip().lower()
+        if first_nl == -1:
+            return "hold" if (lang == "" or "json".startswith(lang) or lang == "json") else "release"
+        if lang not in ("", "json"):
+            return "release"
+        t = t[first_nl + 1:].lstrip()
+        if not t:
+            return "hold"
+    if t[0] == "[":
+        t = t[1:].lstrip()
+        if not t:
+            return "hold"
+    if t[0] != "{":
+        return "release"
+    rest = t[1:].lstrip()
+    if not rest:
+        return "hold"
+    if rest[0] != '"':
+        return "release"
+    key = rest[1:]
+    end = key.find('"')
+    if end == -1:
+        return "hold" if any(k.startswith(key) for k in _TOOLISH_KEYS) else "release"
+    return "hold" if key[:end] in _TOOLISH_KEYS else "release"
+
+
+def _call_from_obj(obj: Any, known_names: Optional[set] = None) -> Optional[Dict[str, Any]]:
+    if not isinstance(obj, dict):
+        return None
+    if isinstance(obj.get("function"), dict):
+        obj = {**obj["function"], **{k: v for k, v in obj.items() if k != "function"}}
+    name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+    if not isinstance(name, str) or not re.match(r"^[A-Za-z_][\w.\-]{0,63}$", name):
+        return None
+    args: Any = None
+    for k in ("arguments", "args", "parameters", "input"):
+        if k in obj:
+            args = obj[k]
+            break
+    if args is None:
+        # Flat form {"name": "read_file", "path": "a"}: only for a tool this session really has.
+        if not known_names or name not in known_names:
+            return None
+        args = {k: v for k, v in obj.items() if k not in ("name", "tool", "tool_name", "type", "id")}
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args) if args.strip() else {}
+        except json.JSONDecodeError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            return None
+        args = parsed
+    if not isinstance(args, dict):
+        return None
+    return {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+
+def extract_text_tool_calls(content: str, known_names: Optional[set] = None) -> List[Dict[str, Any]]:
+    """Parse an answer that is only a tool call (or a list of them) written as JSON. [] when it is not."""
+    body = _strip_fence(content or "")
+    if not body or body[0] not in "{[":
+        return []
+    try:
+        obj = json.loads(body)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list):
+        items = obj["tool_calls"]
+    elif isinstance(obj, list):
+        items = obj
+    else:
+        items = [obj]
+    calls = []
+    for it in items:
+        c = _call_from_obj(it, known_names)
+        if c is None:
+            return []
+        calls.append(c)
+    return calls
 
 
 def _format_stats_line(res: Dict[str, Any], color: bool) -> str:
@@ -101,8 +253,9 @@ class AgentSession:
         self.client = client
         self.registry = registry
         self.cwd = cwd or os.getcwd()
-        self.system_prompt = build_system_prompt(self.cwd, system_prompt)
-        self.effort = effort
+        self.tools_enabled = bool(registry is not None and registry.names())
+        self.system_prompt = build_system_prompt(self.cwd, system_prompt, tools_enabled=self.tools_enabled)
+        self.effort = normalize_effort(effort) or "medium"
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.max_steps = int(max_steps)
@@ -113,6 +266,24 @@ class AgentSession:
         self.messages = [{"role": "system", "content": self.system_prompt}]
         self.client.reset_cache()
 
+    def _repair_history(self) -> None:
+        """After an interrupt, give every pending tool call a result so the history stays valid."""
+        answered = {m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"}
+        fixed: List[Dict[str, Any]] = []
+        for m in self.messages:
+            fixed.append(m)
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                for tc in m["tool_calls"]:
+                    if tc.get("id") not in answered:
+                        fixed.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id"),
+                            "name": (tc.get("function") or {}).get("name", ""),
+                            "content": json.dumps({"error": "interrupted by the user"}),
+                        })
+                        answered.add(tc.get("id"))
+        self.messages = fixed
+
     def run_turn(
         self,
         user_text: str,
@@ -121,17 +292,33 @@ class AgentSession:
         out_stream=None,
         err_stream=None,
     ) -> Dict[str, Any]:
+        n_before = len(self.messages)
+        self.messages.append({"role": "user", "content": user_text})
+        try:
+            return self._run_turn(interactive=interactive, out_stream=out_stream, err_stream=err_stream)
+        except KeyboardInterrupt:
+            # Keep what already happened (tool results, the question) and close any open tool calls.
+            self._repair_history()
+            raise
+        except Exception:
+            # Failed turn (server error, lost connection): drop it so a retry starts clean.
+            del self.messages[n_before:]
+            raise
+
+    def _run_turn(self, *, interactive: bool, out_stream, err_stream) -> Dict[str, Any]:
         out = out_stream or sys.stdout
         err = err_stream or sys.stderr
         color = _use_color(out)
-        self.messages.append({"role": "user", "content": user_text})
-        tools_schema = self.registry.openai_schemas() if self.registry else None
+        tools_schema = self.registry.openai_schemas() if self.tools_enabled else None
         used_tools: List[str] = []
         last_res: Dict[str, Any] = {}
 
         for step in range(self.max_steps):
             in_think = False
             started_content = False
+            last_char = "\n"
+            held: List[str] = []
+            holding = True
 
             if interactive and step == 0:
                 out.write(f"\n{_c(CYAN, f'⚡ {self.client.model}', color)}\n")
@@ -147,18 +334,32 @@ class AgentSession:
                 out.write(_c(DIM, chunk, color))
                 out.flush()
 
-            def on_ct(chunk: str):
-                nonlocal in_think, started_content
+            def write_content(chunk: str):
+                nonlocal in_think, started_content, last_char
+                if not chunk:
+                    return
                 if in_think:
                     out.write("\n")
                     in_think = False
                 started_content = True
                 out.write(chunk)
+                last_char = chunk[-1]
                 out.flush()
+
+            def on_ct(chunk: str):
+                nonlocal holding
+                if holding:
+                    held.append(chunk)
+                    if _toolish_prefix_state("".join(held)) == "release":
+                        holding = False
+                        write_content("".join(held))
+                        held.clear()
+                    return
+                write_content(chunk)
 
             res = self.client.stream_chat_completion(
                 messages=self.messages,
-                tools=tools_schema if tools_schema else None,
+                tools=tools_schema,
                 effort=self.effort,
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
@@ -166,22 +367,49 @@ class AgentSession:
                 on_content=on_ct,
             )
             last_res = res
-            tcs = res.get("tool_calls") or []
+            tcs = [tc for tc in (res.get("tool_calls") or []) if isinstance(tc, dict)]
             content = res.get("content") or ""
+            text_calls: List[Dict[str, Any]] = []
+
+            if holding and content:
+                # The whole answer looked like the start of a tool call: decide now.
+                known = set(self.registry.names()) if self.tools_enabled else None
+                text_calls = extract_text_tool_calls(content, known) if not tcs else []
+                if not text_calls:
+                    write_content(content)
+                elif self.tools_enabled:
+                    tcs = [
+                        {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function", "function": c}
+                        for c in text_calls
+                    ]
+                    content = ""
+                else:
+                    names = ", ".join(c["name"] for c in text_calls)
+                    note = (
+                        f"[The model tried to use a tool ({names}), but tools are off in chat mode. "
+                        "Run `collider` for agent mode with tools.]"
+                    )
+                    write_content(_c(YELLOW, note, color))
 
             if in_think and not started_content:
                 out.write("\n")
 
-            if tcs and self.registry is not None:
-                if started_content and not content.endswith("\n"):
+            if tcs and self.tools_enabled:
+                if started_content and last_char != "\n":
                     out.write("\n")
-                self.messages.append(
-                    {
-                        "role": "assistant",
-                        "content": content if content else None,
-                        "tool_calls": tcs,
-                    }
-                )
+                seen_ids = set()
+                for i, tc in enumerate(tcs):
+                    tid = tc.get("id")
+                    if not tid or tid in seen_ids:
+                        tc["id"] = f"call_{uuid.uuid4().hex[:12]}"
+                    seen_ids.add(tc["id"])
+                    tc.setdefault("type", "function")
+                    fn = tc.setdefault("function", {})
+                    fn.setdefault("name", "")
+                    if not isinstance(fn.get("arguments"), str):
+                        fn["arguments"] = json.dumps(fn.get("arguments") or {}, ensure_ascii=False)
+                assistant_msg: Dict[str, Any] = {"role": "assistant", "content": content if content else None, "tool_calls": tcs}
+                self.messages.append(assistant_msg)
                 for tc in tcs:
                     fn = tc.get("function") or {}
                     fn_name = str(fn.get("name", ""))
@@ -189,24 +417,40 @@ class AgentSession:
                     used_tools.append(fn_name)
                     summary = _summarize_tool_call(fn_name, fn_args)
                     t_stream = out if interactive else err
-                    t_stream.write(_c(DIM, f"  ⚙ {summary}", _use_color(t_stream)))
+                    t_color = _use_color(t_stream)
+                    t_stream.write(_c(DIM, f"  ⚙ {summary}", t_color))
                     t_stream.flush()
                     t0 = time.perf_counter()
-                    tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
+                    try:
+                        tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
+                    except KeyboardInterrupt:
+                        t_stream.write(_c(YELLOW, "  [stopped]\n", t_color))
+                        t_stream.flush()
+                        raise
                     ms = (time.perf_counter() - t0) * 1000.0
-                    t_stream.write(_c(DIM, f"  ({len(tool_out)} chars, {ms:.0f}ms)\n", _use_color(t_stream)))
+                    is_err = tool_out.startswith('{"error"')
+                    note = f"  ({len(tool_out)} chars, {ms:.0f}ms{', error' if is_err else ''})\n"
+                    t_stream.write(_c(DIM, note, t_color))
                     t_stream.flush()
                     self.messages.append(
                         {
                             "role": "tool",
-                            "tool_call_id": tc.get("id") or "call_0",
+                            "tool_call_id": tc.get("id"),
                             "name": fn_name,
                             "content": tool_out,
                         }
                     )
                 continue
 
-            if content and not content.endswith("\n"):
+            if tcs and not self.tools_enabled:
+                names = ", ".join(str((tc.get("function") or {}).get("name", "")) for tc in tcs)
+                write_content(_c(YELLOW, f"[The model asked for tools ({names}), but tools are off in this mode.]", color))
+                content = content or ""
+
+            if res.get("finish_reason") == "length":
+                write_content(("\n" if started_content and last_char != "\n" else "")
+                              + _c(YELLOW, f"[Stopped at the {self.max_tokens}-token limit; raise it with --max-tokens.]", color))
+            if started_content and last_char != "\n":
                 out.write("\n")
             if interactive or os.environ.get("COLLIDER_SHOW_STATS") == "1":
                 out.write(_format_stats_line(res, color) + "\n")
@@ -214,8 +458,20 @@ class AgentSession:
             self.messages.append({"role": "assistant", "content": content})
             return {"ok": True, "content": content, "tools": used_tools, "steps": step + 1, "response": res}
 
-        err.write(_c(YELLOW, f"Reached max tool steps ({self.max_steps}).\n", _use_color(err)))
+        err.write(_c(YELLOW, f"Reached the limit of {self.max_steps} tool steps in one turn.\n", _use_color(err)))
+        # Close the turn so the next message starts from a valid history.
+        self.messages.append({"role": "assistant", "content": last_res.get("content", "") or ""})
         return {"ok": True, "content": last_res.get("content", ""), "tools": used_tools, "steps": self.max_steps, "response": last_res}
+
+
+HELP_TEXT = (
+    "  /clear              Reset conversation history\n"
+    "  /tools              List registered built-in, custom, and MCP tools\n"
+    "  /effort <level>     Set reasoning effort (none, low, medium, high, xhigh)\n"
+    "  /think [on|off]     Toggle streaming thinking display\n"
+    "  /status             Query server health and KV cache telemetry\n"
+    "  /exit               Quit Collider (also Ctrl-D, or Ctrl-C twice)"
+)
 
 
 def run_agent_session(
@@ -229,6 +485,8 @@ def run_agent_session(
     max_tokens: int = 16384,
     show_thinking: bool = False,
     system_prompt: Optional[str] = None,
+    interactive: Optional[bool] = None,
+    input_fn=None,
 ) -> int:
     """Run one-shot or interactive REPL session."""
     session = AgentSession(
@@ -241,24 +499,28 @@ def run_agent_session(
         system_prompt=system_prompt,
     )
     color = _use_color(sys.stdout)
-    interactive = one_shot_prompt is None and sys.stdin.isatty()
+    if interactive is None:
+        interactive = one_shot_prompt is None and sys.stdin.isatty()
+    read_line = input_fn or input
 
     if one_shot_prompt is not None:
         try:
             session.run_turn(one_shot_prompt, interactive=False)
             return 0
         except KeyboardInterrupt:
+            print(file=sys.stderr)
             return 130
         except Exception as exc:
             print(f"{_c(RED, '✗', _use_color(sys.stderr))} {exc}", file=sys.stderr)
             return 1
 
     if interactive:
-        try:
-            import readline  # noqa: F401
-        except Exception:
-            pass
-        if registry is not None:
+        if input_fn is None:
+            try:
+                import readline  # noqa: F401
+            except Exception:
+                pass
+        if session.tools_enabled:
             threading.Thread(
                 target=client.warm_prefix,
                 args=(
@@ -270,29 +532,35 @@ def run_agent_session(
             ).start()
         kv_lbl = (server_status or {}).get("kv_label", "OpenAI Local API")
         n_tools = len(registry.names()) if registry else 0
-        tool_note = f"{n_tools} tools" if registry else "chat-only"
+        tool_note = f"{n_tools} tools" if session.tools_enabled else "chat only, no tools"
         print()
         print(
-            f"{_c(CYAN, '⚡', color)} {_c(BOLD, 'Fermion Collider (OSS)', color)} · "
+            f"{_c(CYAN, '⚡', color)} {_c(BOLD, 'Fermion Collider', color)} · "
             f"{_c(GREEN, client.model, color)} {_c(DIM, f'({client.base_url})', color)}"
         )
         print(_c(DIM, f"  {kv_lbl} · {tool_note} · effort={session.effort}", color))
         print(_c(DIM, f"  Workspace: {session.cwd}  ·  /help /clear /tools /effort /think /status /exit", color))
         print()
 
+    last_ctrl_c = 0.0
     while True:
         try:
             prompt_str = f"\n{_c(BOLD, '❯', color)} " if interactive else ""
-            line = input(prompt_str)
+            line = read_line(prompt_str)
         except EOFError:
             if interactive:
                 print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
             return 0
         except KeyboardInterrupt:
-            if interactive:
-                print()
-                continue
-            return 130
+            if not interactive:
+                return 130
+            now = time.monotonic()
+            if now - last_ctrl_c <= CTRL_C_EXIT_WINDOW_S:
+                print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
+                return 0
+            last_ctrl_c = now
+            print("\n" + _c(DIM, "(Press Ctrl-C again to exit, or Ctrl-D / /exit)", color))
+            continue
 
         text = line.strip()
         if not text:
@@ -305,33 +573,26 @@ def run_agent_session(
                     print(_c(DIM, "Goodbye from Fermion Collider!", color))
                 return 0
             if cmd == "/help":
-                print(
-                    "  /clear              Reset conversation history\n"
-                    "  /tools              List registered built-in, custom, and MCP tools\n"
-                    "  /effort <l|m|h>     Set reasoning effort (low, medium, high)\n"
-                    "  /think [on|off]     Toggle streaming thinking display\n"
-                    "  /status             Query server health and KV cache telemetry\n"
-                    "  /exit               Quit Collider"
-                )
+                print(HELP_TEXT)
                 continue
             if cmd == "/clear":
                 session.reset()
                 print(_c(GREEN, "✓ Conversation cleared.", color))
                 continue
             if cmd == "/tools":
-                if not registry or not registry.list_tools():
-                    print("  No tools active (--no-tools).")
+                if not session.tools_enabled:
+                    print("  No tools active (chat mode).")
                 else:
                     for t in registry.list_tools():
                         print(f"  - {t.name:20s} [{t.source}] {t.description}")
                 continue
             if cmd == "/effort":
-                if len(parts) >= 2 and parts[1].lower() in ("none", "low", "medium", "high", "off", "n", "l", "m", "h"):
-                    mp = {"off": "none", "n": "none", "l": "low", "m": "medium", "h": "high"}
-                    session.effort = mp.get(parts[1].lower(), parts[1].lower())
+                eff = normalize_effort(parts[1]) if len(parts) >= 2 else None
+                if eff:
+                    session.effort = eff
                     print(_c(GREEN, f"✓ Reasoning effort set to {session.effort}.", color))
                 else:
-                    print(f"Current effort: {session.effort} (usage: /effort none|low|medium|high)")
+                    print(f"Current effort: {session.effort} (usage: /effort none|low|medium|high|xhigh)")
                 continue
             if cmd == "/think":
                 session.show_thinking = (
@@ -352,5 +613,7 @@ def run_agent_session(
             session.run_turn(text, interactive=interactive)
         except KeyboardInterrupt:
             print("\n" + _c(YELLOW, "[interrupted]", color))
+            if not interactive:
+                return 130
         except Exception as exc:
             print(f"\n{_c(RED, '✗', _use_color(sys.stderr))} {exc}", file=sys.stderr)

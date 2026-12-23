@@ -1,6 +1,6 @@
-# Fermion Collider (Open-Source CLI)
+# Fermion Collider
 
-**A clean, zero-dependency, Apache-2.0 local agent CLI for Neutrino-2 and any OpenAI-compatible local server (`http://127.0.0.1:8000/v1`).**
+**The open-source agent interface for Neutrino-2 (Apache-2.0, zero dependencies). It also works with any OpenAI-compatible local server (`http://127.0.0.1:8000/v1`).**
 
 Inspect every line, fork freely, register custom Python tools in 10 lines, or attach any stdio MCP server.
 
@@ -11,7 +11,7 @@ Inspect every line, fork freely, register custom Python tools in 10 lines, or at
 Fermion Research ships two complementary open-interface components:
 
 1. **`pip install fermion-research`** (Core Local Runtime + Browser Studio UI + OpenAI API)
-   - Runs `Neutrino-2` locally on Apple Silicon with Metal 4, Fermion-KV (`32K` to `131K`), and lossless speculative decoding.
+   - Runs `Neutrino-2` locally on Apple silicon Macs and on Linux with an NVIDIA GPU, with 32K to 131K context.
    - Commands: `fermion chat neutrino-2`, `fermion serve neutrino-2`, `fermion studio neutrino-2`.
 2. **`fermion-collider`** (This Repo, Apache-2.0 Open-Source Agent CLI)
    - Pure Python stdlib client + extensible tool registry + MCP stdio bridge.
@@ -32,7 +32,7 @@ pip install "git+https://github.com/fermionresearch/collider"
 # 3. Start Neutrino-2 (or let `collider` auto-start it on demand)
 fermion serve neutrino-2
 
-# 4. Run interactive agent mode or a one-shot coding task
+# 4. Run interactive agent mode or a one-shot task
 collider
 collider "Inspect this directory and run the unit tests"
 

@@ -1,4 +1,4 @@
-"""Open-source Fermion Collider CLI (`collider`).
+"""Fermion Collider command line (`collider`), the open-source agent interface for Neutrino-2.
 
 Connects to any OpenAI-compatible local server (default: http://127.0.0.1:8000/v1)
 or auto-spawns `fermion serve neutrino-2` from `pip install fermion-research`.
@@ -8,12 +8,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
+import signal
+import subprocess
 import sys
 from typing import List, Optional
 
 from . import __version__
-from .agent import run_agent_session
+from .agent import EFFORT_CHOICES, run_agent_session
 from .client import (
     DEFAULT_API_KEY,
     DEFAULT_BASE_URL,
@@ -21,6 +22,7 @@ from .client import (
     KV_PUBLIC_CHOICES,
     ColliderClient,
     ensure_local_server,
+    find_fermion_command,
     kv_display_label,
 )
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
@@ -91,12 +93,12 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Do not auto-spawn `fermion serve`; require an already-running server",
     )
-    p.add_argument("--effort", default="medium", choices=["none", "low", "medium", "high"], help="Reasoning effort (default: medium)")
+    p.add_argument("--effort", default="medium", choices=list(EFFORT_CHOICES), help="Reasoning effort: none, low, medium, high, xhigh (default: medium)")
     p.add_argument("--temp", type=float, default=0.4, help="Sampling temperature (default: 0.4)")
     p.add_argument("--max-tokens", type=int, default=16384, help="Max completion tokens (default: 16384)")
     p.add_argument("--show-thinking", action="store_true", help="Stream reasoning tokens before answers")
     p.add_argument("--system", default=None, help="Custom system prompt")
-    p.add_argument("--no-tools", action="store_true", help="Disable built-in local coding tools (pure chat)")
+    p.add_argument("--no-tools", action="store_true", help="Disable the built-in local tools (chat only)")
     p.add_argument("--all-tools", action="store_true", help="Enable extra tools (web_fetch, delete_file, move_file)")
     p.add_argument(
         "--tool-module",
@@ -117,8 +119,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="collider",
         description=(
-            f"Fermion Collider v{__version__} (Apache-2.0): Open-source local agent CLI for Neutrino-2 "
-            "and OpenAI-compatible servers (http://127.0.0.1:8000/v1), with extensible Python tools & MCP support."
+            f"Fermion Collider v{__version__} (Apache-2.0): the open-source agent interface for Neutrino-2, "
+            "also for OpenAI-compatible servers (http://127.0.0.1:8000/v1), with extensible Python tools and MCP support."
         ),
     )
     ap.add_argument("--version", action="version", version=f"Fermion Collider {__version__}")
@@ -205,39 +207,105 @@ def _cmd_status(args) -> int:
     return 0
 
 
+def _neutrino2_engine_check(fermion_cmd: Optional[List[str]], timeout: float = 120.0) -> tuple[Optional[bool], str]:
+    """Ask `fermion doctor --json` whether Neutrino-2 can run on this machine.
+
+    Returns (True, detail) when it can, (False, reason) when it cannot, (None, detail) when unknown.
+    """
+    if not fermion_cmd:
+        return None, "fermion-research is not installed"
+    try:
+        proc = subprocess.run(
+            [*fermion_cmd, "doctor", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "`fermion doctor` did not finish"
+    except OSError as exc:
+        return None, f"could not run `fermion doctor`: {exc}"
+    out = proc.stdout or ""
+    try:
+        rep = json.loads(out[out.find("{"):]) if "{" in out else None
+    except json.JSONDecodeError:
+        rep = None
+    if not isinstance(rep, dict):
+        return None, "`fermion doctor` gave no report"
+    checks = {c.get("check"): c for c in rep.get("checks") or [] if isinstance(c, dict)}
+    for name in ("neutrino2_runtime", "neutrino2_dylib"):
+        c = checks.get(name)
+        if c is None:
+            continue
+        detail = str(c.get("detail") or "")
+        if c.get("status") == "unavailable" or not c.get("ok"):
+            reason = detail
+            if reason.lower().startswith("not available:"):
+                reason = reason.split(":", 1)[1].strip()
+            reason = reason.replace(" (speech models still work)", "")
+            return False, reason or "the Neutrino-2 engine is not available"
+        return True, detail
+    return None, "`fermion doctor` did not report the Neutrino-2 engine"
+
+
 def _cmd_doctor(args) -> int:
     client = ColliderClient(base_url=args.base_url, api_key=args.api_key, model=args.model)
-    fermion_bin = shutil.which("fermion")
+    fermion_cmd = find_fermion_command()
     st = client.status(timeout=1.0)
-    checks = [
-        {"check": "python", "ok": sys.version_info >= (3, 10), "detail": f"Python {sys.version.split()[0]}"},
-        {
-            "check": "fermion_runtime",
-            "ok": True,
-            "detail": f"found at {fermion_bin}" if fermion_bin else "not on PATH (install with `pip install fermion-research`)",
-        },
-        {
+    checks = [{"check": "python", "ok": sys.version_info >= (3, 10), "detail": f"Python {sys.version.split()[0]}"}]
+
+    if st:
+        checks.append({
             "check": "local_api",
             "ok": True,
-            "detail": (
-                f"reachable at {client.base_url} ({st.get('kv_label', st.get('model', 'ok'))})"
-                if st
-                else f"idle at {client.base_url} (auto-starts `fermion serve neutrino-2` when needed)"
-            ),
-        },
-        {
-            "check": "kv_modes",
+            "detail": f"reachable at {client.base_url} ({st.get('kv_label', st.get('model', 'ok'))})",
+        })
+    else:
+        checks.append({
+            "check": "local_api",
             "ok": True,
-            "detail": ", ".join(f"{k}={kv_display_label(k)}" for k in KV_PUBLIC_CHOICES),
-        },
-    ]
+            "status": "idle",
+            "detail": f"no server at {client.base_url} yet (Collider starts `fermion serve {client.model}` when needed)",
+        })
+
+    if fermion_cmd:
+        where = fermion_cmd[0] if len(fermion_cmd) == 1 else f"{fermion_cmd[0]} (Python module)"
+        checks.append({"check": "fermion_runtime", "ok": True, "detail": f"found: {where}"})
+    else:
+        checks.append({
+            "check": "fermion_runtime",
+            "ok": bool(st),
+            "detail": "not installed (install with `pip install -U fermion-research`)"
+            + (", but a server is already running" if st else ""),
+        })
+
+    if not st:
+        eng_ok, eng_detail = _neutrino2_engine_check(fermion_cmd)
+        if eng_ok is True:
+            checks.append({"check": "neutrino2_engine", "ok": True, "detail": eng_detail})
+        elif eng_ok is False:
+            checks.append({
+                "check": "neutrino2_engine",
+                "ok": False,
+                "detail": f"Neutrino-2 cannot run on this machine: {eng_detail}. "
+                          "Use --base-url to point Collider at an OpenAI-compatible server elsewhere.",
+            })
+        elif fermion_cmd:
+            checks.append({"check": "neutrino2_engine", "ok": False, "detail": eng_detail})
+
+    checks.append({
+        "check": "kv_modes",
+        "ok": True,
+        "detail": ", ".join(f"{k}={kv_display_label(k)}" for k in KV_PUBLIC_CHOICES),
+    })
     all_ok = all(c["ok"] for c in checks)
     if args.json:
         print(json.dumps({"ok": all_ok, "version": __version__, "checks": checks}, indent=2))
         return 0 if all_ok else 1
-    print(f"\nFermion Collider (OSS) Doctor v{__version__}")
+    print(f"\nFermion Collider Doctor v{__version__}")
     for c in checks:
-        mark = "✓" if c["ok"] else "✗"
+        mark = "-" if c.get("status") == "idle" else ("✓" if c["ok"] else "✗")
         print(f"  {mark} {c['check']:16s} {c['detail']}")
     print()
     return 0 if all_ok else 1
@@ -246,14 +314,25 @@ def _cmd_doctor(args) -> int:
 def _cmd_run(args) -> int:
     client = ColliderClient(base_url=args.base_url, api_key=args.api_key, model=args.model)
     prompt_text = " ".join(args.prompt).strip() if getattr(args, "prompt", None) else None
-    reg, bridges = _build_registry(
-        no_tools=bool(args.no_tools),
-        all_tools=bool(args.all_tools),
-        tool_modules=list(args.tool_module or []),
-        mcp_config=args.mcp_config,
-    )
     managed = None
+    bridges: List[MCPServerBridge] = []
+
+    def _on_term(signum, _frame):
+        raise SystemExit(128 + int(signum))
+
+    for _sig in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, _sig):
+            try:
+                signal.signal(getattr(signal, _sig), _on_term)
+            except (ValueError, OSError):
+                pass
     try:
+        reg, bridges = _build_registry(
+            no_tools=bool(args.no_tools),
+            all_tools=bool(args.all_tools),
+            tool_modules=list(args.tool_module or []),
+            mcp_config=args.mcp_config,
+        )
         managed = ensure_local_server(
             client,
             autostart=(not args.no_autostart),
@@ -277,10 +356,13 @@ def _cmd_run(args) -> int:
     except RuntimeError as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
     finally:
         for b in bridges:
             b.close()
-        if managed is not None:
+        if managed is not None and managed.process is not None:
             managed.stop()
 
 
@@ -296,14 +378,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(raw)
-    if args.cmd == "tools":
-        return _cmd_tools(args)
-    if args.cmd == "status":
-        return _cmd_status(args)
-    if args.cmd == "doctor":
-        return _cmd_doctor(args)
-    if args.cmd in ("cli", "agent", "chat"):
-        return _cmd_run(args)
+    try:
+        if args.cmd == "tools":
+            return _cmd_tools(args)
+        if args.cmd == "status":
+            return _cmd_status(args)
+        if args.cmd == "doctor":
+            return _cmd_doctor(args)
+        if args.cmd in ("cli", "agent", "chat"):
+            return _cmd_run(args)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
     parser.print_help()
     return 0
 

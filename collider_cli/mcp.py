@@ -46,6 +46,8 @@ class MCPServerBridge:
             env=merged_env,
             text=True,
             bufsize=1,
+            # Own process group: Ctrl-C in the terminal must not kill the MCP server mid-session.
+            start_new_session=(os.name == "posix"),
         )
         init_res = self._rpc(
             "initialize",

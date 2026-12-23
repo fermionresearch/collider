@@ -232,7 +232,8 @@ class ColliderClient:
             payload["tools"] = tools
 
         raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        conn = _make_conn(self._scheme, self._host, self._port, self.timeout)
+        # Long prompts can take minutes to prefill before the first byte arrives.
+        conn = _make_conn(self._scheme, self._host, self._port, max(self.timeout, 3600.0))
 
         t_req = time.perf_counter()
         first_tok_t: Optional[float] = None
@@ -244,18 +245,21 @@ class ColliderClient:
         usage: Dict[str, Any] = {}
 
         try:
-            conn.request(
-                "POST",
-                self._v1_path("/chat/completions"),
-                body=raw_body,
-                headers=self._headers(
-                    {"Content-Type": "application/json", "Accept": "text/event-stream"}
-                ),
-            )
-            resp = conn.getresponse()
+            try:
+                conn.request(
+                    "POST",
+                    self._v1_path("/chat/completions"),
+                    body=raw_body,
+                    headers=self._headers(
+                        {"Content-Type": "application/json", "Accept": "text/event-stream"}
+                    ),
+                )
+                resp = conn.getresponse()
+            except (ConnectionError, OSError, http.client.HTTPException) as exc:
+                raise RuntimeError(f"Lost connection to the server at {self.base_url} ({exc})") from None
             if resp.status != 200:
                 err_body = resp.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"Server error HTTP {resp.status}: {err_body}")
+                raise RuntimeError(f"Server error HTTP {resp.status}: {_error_message(err_body)}")
 
             ctype = (resp.getheader("Content-Type") or "").lower()
             if "application/json" in ctype and "text/event-stream" not in ctype:
@@ -280,7 +284,10 @@ class ColliderClient:
                 }
 
             while True:
-                raw_line = resp.readline()
+                try:
+                    raw_line = resp.readline()
+                except (ConnectionError, OSError, http.client.HTTPException) as exc:
+                    raise RuntimeError(f"Lost connection to the server at {self.base_url} ({exc})") from None
                 if not raw_line:
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -293,6 +300,10 @@ class ColliderClient:
                     obj = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("error"):
+                    raise RuntimeError(f"Server error: {_error_message(obj)}")
                 if obj.get("fermion_stats"):
                     stats = obj["fermion_stats"]
                 if obj.get("usage"):
@@ -323,7 +334,12 @@ class ColliderClient:
                     if first_tok_t is None:
                         first_tok_t = time.perf_counter()
                     for tc in tcs:
-                        idx = int(tc.get("index", len(tool_calls_by_idx)))
+                        if not isinstance(tc, dict):
+                            continue
+                        try:
+                            idx = int(tc.get("index", len(tool_calls_by_idx)))
+                        except (TypeError, ValueError):
+                            idx = len(tool_calls_by_idx)
                         entry = tool_calls_by_idx.get(idx)
                         if entry is None:
                             entry = {
@@ -338,7 +354,8 @@ class ColliderClient:
                         if fn.get("name"):
                             entry["function"]["name"] += fn["name"]
                         if fn.get("arguments"):
-                            entry["function"]["arguments"] += fn["arguments"]
+                            a = fn["arguments"]
+                            entry["function"]["arguments"] += a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
         finally:
             try:
                 conn.close()
@@ -359,30 +376,67 @@ class ColliderClient:
         }
 
 
+def _error_message(body: Any) -> str:
+    """Pull the human-readable message out of an OpenAI-style error body."""
+    obj = body
+    if isinstance(body, (str, bytes)):
+        try:
+            obj = json.loads(body)
+        except Exception:
+            txt = body.decode("utf-8", "replace") if isinstance(body, bytes) else body
+            return txt.strip()[:500] or "no details"
+    if isinstance(obj, dict):
+        err = obj.get("error", obj)
+        if isinstance(err, dict):
+            return str(err.get("message") or err.get("detail") or json.dumps(err))[:500]
+        if err:
+            return str(err)[:500]
+    return json.dumps(obj)[:500]
+
+
 @dataclass
 class ManagedServer:
     """Handle for a `fermion serve` child process spawned automatically by Collider."""
 
     process: Optional[subprocess.Popen]
     status: Dict[str, Any]
+    log_path: Optional[str] = None
 
     def stop(self) -> None:
-        if self.process is None or self.process.poll() is not None:
+        """Stop the server Collider started (and anything it spawned). Safe to call more than once."""
+        proc = self.process
+        if proc is None or proc.poll() is not None:
             return
+        posix = os.name == "posix"
         try:
-            os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
+            if posix:
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
         except Exception:
             try:
-                self.process.terminate()
+                proc.terminate()
             except Exception:
                 pass
         try:
-            self.process.wait(timeout=3.0)
+            proc.wait(timeout=5.0)
+            return
+        except Exception:
+            pass
+        try:
+            if posix:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
         except Exception:
             try:
-                self.process.kill()
+                proc.kill()
             except Exception:
                 pass
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
 
 
 def _is_loopback(host: str) -> bool:
@@ -390,9 +444,67 @@ def _is_loopback(host: str) -> bool:
 
 
 def _is_port_open(host: str, port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.25)
-        return s.connect_ex((host, int(port))) == 0
+    try:
+        infos = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for fam, stype, proto, _cn, addr in infos:
+        try:
+            with socket.socket(fam, stype, proto) as s:
+                s.settimeout(0.25)
+                if s.connect_ex(addr) == 0:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def find_fermion_command() -> Optional[List[str]]:
+    """Locate the `fermion` command from fermion-research: on PATH, next to this Python, or as a module."""
+    exe = shutil.which("fermion")
+    if exe:
+        return [exe]
+    bindir = os.path.dirname(os.path.abspath(sys.executable))
+    for name in ("fermion", "fermion.exe"):
+        cand = os.path.join(bindir, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return [cand]
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("fermion") is not None and importlib.util.find_spec("fermion.cli") is not None:
+            return [sys.executable, "-c", "import sys; from fermion.cli import main; sys.argv[0] = 'fermion'; sys.exit(main())"]
+    except Exception:
+        pass
+    return None
+
+
+def _server_log_path() -> str:
+    home = os.environ.get("FERMION_HOME", "").strip()
+    base = os.path.expanduser(home) if home else os.path.join(os.path.expanduser("~"), ".fermion")
+    d = os.path.join(base, "studio")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        import tempfile
+
+        d = tempfile.gettempdir()
+    return os.path.join(d, "collider-serve.log")
+
+
+def _log_reason(log_path: str) -> str:
+    """The last meaningful lines of the auto-started server's log (no Python traceback frames)."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 8192))
+            txt = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [ln.rstrip() for ln in txt.replace("\r", "\n").splitlines() if ln.strip()]
+    keep = [ln for ln in lines if not ln.startswith(("Traceback", "  File ", "    ")) and "%|" not in ln]
+    return "\n".join(keep[-3:])
 
 
 def ensure_local_server(
@@ -404,9 +516,13 @@ def ensure_local_server(
     no_spec: bool = False,
     effort: str = "medium",
     quiet: bool = False,
-    startup_timeout: float = 120.0,
+    startup_timeout: float = 1800.0,
 ) -> ManagedServer:
-    """Connect to a running OpenAI server or auto-spawn `fermion serve neutrino-2`."""
+    """Connect to a running OpenAI server or auto-spawn `fermion serve neutrino-2`.
+
+    The first start downloads the model weights, so the wait is long; it ends early if the
+    server process exits, and Ctrl-C stops the half-started server.
+    """
     st = client.status(timeout=1.5)
     if st is not None:
         return ManagedServer(process=None, status=st)
@@ -415,27 +531,28 @@ def ensure_local_server(
         raise RuntimeError(
             f"No server responding at {client.base_url}.\n"
             f"Start one locally with:\n"
-            f"  pip install fermion-research\n"
+            f"  pip install -U fermion-research\n"
             f"  fermion serve {client.model} --kv {kv}" + (f" --ctx {ctx}" if ctx else "")
         )
 
     if _is_port_open(client.host, client.port):
         raise RuntimeError(
-            f"Port {client.port} on {client.host} is open, but did not answer OpenAI /health or /v1/models."
+            f"Port {client.port} on {client.host} is in use by a program that is not an OpenAI-compatible server. "
+            f"Stop it, or point Collider at another port with --base-url."
         )
 
-    fermion_bin = shutil.which("fermion")
-    if not fermion_bin:
+    fermion_cmd = find_fermion_command()
+    if not fermion_cmd:
         raise RuntimeError(
-            f"Local server is not running at {client.base_url} and `fermion` CLI was not found on PATH.\n"
-            "Install the Fermion runtime and launch Neutrino-2:\n"
-            "  pip install fermion-research\n"
+            f"No server is running at {client.base_url} and the `fermion` command was not found.\n"
+            "Install the Neutrino-2 runtime and start it:\n"
+            "  pip install -U fermion-research\n"
             f"  fermion serve {client.model} --kv {kv}"
         )
 
     eff_kv = resolve_kv_alias(kv, ctx=ctx)
     cmd = [
-        fermion_bin,
+        *fermion_cmd,
         "serve",
         client.model,
         "--host",
@@ -452,36 +569,63 @@ def ensure_local_server(
     if no_spec:
         cmd.append("--no-spec")
 
-    if not quiet:
-        ctx_str = f" · {ctx.upper()} ctx" if ctx else ""
-        print(
-            f"[collider] Auto-starting `{fermion_bin} serve {client.model}` "
-            f"({kv_display_label(kv, ctx=ctx)}{ctx_str}) on http://{client.host}:{client.port}/v1 ...",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
+    log_path = _server_log_path()
+    ctx_str = f" · {str(ctx).upper()} ctx" if ctx else ""
+    print(
+        f"[collider] Starting `fermion serve {client.model}` "
+        f"({kv_display_label(kv, ctx=ctx)}{ctx_str}) on http://{client.host}:{client.port}/v1 ...",
+        file=sys.stderr,
+        flush=True,
     )
 
-    deadline = time.time() + startup_timeout
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            err_txt = ""
-            try:
-                err_txt = (proc.stderr.read() or b"").decode("utf-8", errors="replace")[-1200:]
-            except Exception:
-                pass
-            raise RuntimeError(f"`fermion serve` exited early (code={proc.returncode}):\n{err_txt}")
-        st = client.status(timeout=0.5)
-        if st is not None:
-            return ManagedServer(process=proc, status=st)
-        time.sleep(0.15)
+    log_f = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError as exc:
+        log_f.close()
+        raise RuntimeError(f"Could not start `fermion serve`: {exc}") from None
+    finally:
+        try:
+            log_f.close()
+        except Exception:
+            pass
+    managed = ManagedServer(process=proc, status={}, log_path=log_path)
 
-    ManagedServer(process=proc, status={}).stop()
-    raise RuntimeError(f"Timed out waiting for local server at {client.base_url} after {startup_timeout:.0f}s.")
+    t0 = time.time()
+    next_note = t0 + 20.0
+    try:
+        while time.time() - t0 < startup_timeout:
+            if proc.poll() is not None:
+                reason = _log_reason(log_path)
+                raise RuntimeError(
+                    f"`fermion serve {client.model}` exited (code {proc.returncode})"
+                    + (f":\n{reason}" if reason else ".")
+                    + f"\nFull log: {log_path}"
+                )
+            st = client.status(timeout=0.5)
+            if st is not None:
+                managed.status = st
+                return managed
+            if time.time() >= next_note:
+                print(
+                    f"[collider] Still starting ({int(time.time() - t0)}s). The first start downloads the model weights. "
+                    f"Log: {log_path}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                next_note = time.time() + 30.0
+            time.sleep(0.25)
+    except BaseException:
+        managed.stop()
+        raise
+
+    managed.stop()
+    raise RuntimeError(
+        f"Timed out after {startup_timeout:.0f}s waiting for the server at {client.base_url}. Log: {log_path}"
+    )

@@ -1,4 +1,4 @@
-"""Extensible Tool Registry and built-in local coding tools for Fermion Collider."""
+"""Extensible Tool Registry and built-in local tools for Fermion Collider."""
 from __future__ import annotations
 
 import fnmatch
@@ -6,15 +6,20 @@ import importlib
 import importlib.util
 import inspect
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 MAX_TOOL_OUTPUT_CHARS = 16000
+MAX_READ_BYTES = 8 * 1024 * 1024
 
 
 @dataclass
@@ -132,16 +137,21 @@ class ToolRegistry:
     def execute(self, name: str, raw_args: Any, base_dir: str) -> str:
         spec = self._tools.get(name)
         if spec is None:
-            return json.dumps({"error": f"Unknown tool: {name}"})
+            avail = ", ".join(sorted(self._tools)) or "none"
+            return json.dumps({"error": f"Unknown tool: {name!r}. Available tools: {avail}"})
         if isinstance(raw_args, str):
             try:
                 args = json.loads(raw_args) if raw_args.strip() else {}
             except json.JSONDecodeError as exc:
-                return json.dumps({"error": f"Invalid JSON arguments: {exc}"})
+                return json.dumps({"error": f"Invalid JSON arguments for {name}: {exc}. Send the arguments as a JSON object."})
         elif isinstance(raw_args, dict):
             args = raw_args
-        else:
+        elif raw_args is None:
             args = {}
+        else:
+            args = raw_args
+        if not isinstance(args, dict):
+            return json.dumps({"error": f"Arguments for {name} must be a JSON object, got {type(args).__name__}"})
         try:
             out = spec.handler(args, base_dir)
             return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
@@ -155,29 +165,60 @@ class ToolRegistry:
 
         Plugins define `register_tools(registry: ToolRegistry)` or a `TOOLS` list of ToolSpec.
         """
+        _alias_collider_cli()
         before = set(self._tools.keys())
         p = Path(target).expanduser()
-        if p.is_file():
-            mod_name = f"collider_plugin_{p.stem}"
-            spec = importlib.util.spec_from_file_location(mod_name, str(p.resolve()))
-            if spec is None or spec.loader is None:
-                raise RuntimeError(f"Cannot load Python plugin from {p}")
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-        else:
-            mod = importlib.import_module(target)
+        try:
+            if p.is_file():
+                mod_name = f"collider_plugin_{p.stem}"
+                spec = importlib.util.spec_from_file_location(mod_name, str(p.resolve()))
+                if spec is None or spec.loader is None:
+                    raise RuntimeError(f"Cannot load Python plugin from {p}")
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+            elif target.endswith(".py") or os.sep in target or "/" in target:
+                raise RuntimeError(f"Tool module file not found: {p}")
+            else:
+                mod = importlib.import_module(target)
 
-        if hasattr(mod, "register_tools") and callable(mod.register_tools):
-            mod.register_tools(self)
-        elif hasattr(mod, "TOOLS"):
-            for item in mod.TOOLS:
-                if isinstance(item, ToolSpec):
-                    self.register(item)
-        else:
-            raise RuntimeError(
-                f"Plugin {target!r} must define `register_tools(registry)` or `TOOLS = [ToolSpec(...)]`"
-            )
+            if hasattr(mod, "register_tools") and callable(mod.register_tools):
+                mod.register_tools(self)
+            elif hasattr(mod, "TOOLS"):
+                for item in mod.TOOLS:
+                    if isinstance(item, ToolSpec) or all(hasattr(item, a) for a in ("name", "parameters", "handler")):
+                        self.register(item)
+            else:
+                raise RuntimeError(
+                    f"Plugin {target!r} must define `register_tools(registry)` or `TOOLS = [ToolSpec(...)]`"
+                )
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"Could not load tool module {target!r}: {type(exc).__name__}: {exc}") from None
         return sorted(set(self._tools.keys()) - before)
+
+
+def _alias_collider_cli() -> None:
+    """Let plugins written as `from collider_cli.tools import ...` load in every install of Collider.
+
+    Collider ships inside fermion-research as `fermion._collider`; a plugin that imports `collider_cli`
+    then gets this package when no separate checkout is installed.
+    """
+    pkg = __name__.rsplit(".", 1)[0]
+    if pkg == "collider_cli" or "collider_cli" in sys.modules:
+        return
+    if importlib.util.find_spec("collider_cli") is not None:
+        return
+    parent = sys.modules.get(pkg)
+    if parent is None:
+        return
+    sys.modules["collider_cli"] = parent
+    for sub in ("tools", "client", "agent", "mcp", "cli"):
+        full = f"{pkg}.{sub}"
+        try:
+            sys.modules[f"collider_cli.{sub}"] = importlib.import_module(full)
+        except Exception:
+            pass
 
 
 def _resolve_path(raw: str, base_dir: str) -> Path:
@@ -194,8 +235,79 @@ def _truncate(s: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     return f"{s[:half]}\n... [truncated {len(s) - limit} chars] ...\n{s[-half:]}"
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Stop a command started by run_shell_command and everything it spawned."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+def run_shell_command(command: str, workdir: str, timeout_s: float) -> Dict[str, Any]:
+    """Run a shell command with no stdin, in its own process group.
+
+    On timeout or Ctrl-C (KeyboardInterrupt) the whole process group is stopped; Ctrl-C is then re-raised.
+    """
+    bash = "/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")
+    popen_kw: Dict[str, Any] = dict(
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if os.name == "posix":
+        popen_kw["start_new_session"] = True
+    if bash:
+        proc = subprocess.Popen([bash, "-lc", command], **popen_kw)
+    else:
+        proc = subprocess.Popen(command, shell=True, **popen_kw)
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=2.0)
+        except Exception:
+            out, err = "", ""
+    except BaseException:
+        _kill_process_tree(proc)
+        raise
+    return {
+        "exit_code": None if timed_out else int(proc.returncode),
+        "stdout": out or "",
+        "stderr": err or "",
+        "timed_out": timed_out,
+    }
+
+
 def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = False) -> ToolRegistry:
-    """Register the 6 lean core coding tools (plus 3 optional extra tools)."""
+    """Register the 6 core local tools (plus 3 optional extra tools)."""
 
     def _read_file(args: Dict[str, Any], base_dir: str) -> str:
         p = _resolve_path(str(args.get("path", "")), base_dir)
@@ -203,9 +315,16 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             return json.dumps({"error": f"File not found: {p}"})
         if p.is_dir():
             return json.dumps({"error": f"Path is a directory, use list_dir: {p}"})
+        start, end = args.get("start_line"), args.get("end_line")
+        size = p.stat().st_size
+        if size > MAX_READ_BYTES and start is None and end is None:
+            return json.dumps({"error": f"File is {size} bytes; read it in parts with start_line and end_line: {p}"})
+        with p.open("rb") as fh:
+            head = fh.read(4096)
+        if b"\x00" in head:
+            return json.dumps({"error": f"Binary file, not text: {p} ({size} bytes)"})
         text = p.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
-        start, end = args.get("start_line"), args.get("end_line")
         if start is not None or end is not None:
             s_idx = max(0, int(start or 1) - 1)
             e_idx = int(end) if end is not None else len(lines)
@@ -226,6 +345,8 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             return json.dumps({"error": f"File not found: {p}"})
         old_t = str(args.get("old_text", ""))
         new_t = str(args.get("new_text", ""))
+        if not old_t:
+            return json.dumps({"error": "old_text must not be empty; use write_file to create or overwrite a file"})
         cur = p.read_text(encoding="utf-8", errors="replace")
         if old_t not in cur:
             return json.dumps({"error": f"old_text not found in {p}"})
@@ -275,9 +396,11 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             cmd = [rg, "-n", "--max-count", "50", "--color", "never"]
             if glob_pat:
                 cmd.extend(["-g", str(glob_pat)])
-            cmd.extend([pattern, str(root)])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            cmd.extend(["-e", pattern, "--", str(root)])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
             out = (proc.stdout or "").strip()
+            if proc.returncode == 2 and not out:
+                return json.dumps({"error": (proc.stderr or "search failed").strip()[:500]})
             return _truncate(out) if out else "(no matches)"
         rx = re.compile(pattern)
         hits: List[str] = []
@@ -306,19 +429,16 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         if not command:
             return json.dumps({"error": "command is required"})
         workdir = str(_resolve_path(str(args["workdir"]), base_dir)) if args.get("workdir") else base_dir
+        if not Path(workdir).is_dir():
+            return json.dumps({"error": f"workdir is not a directory: {workdir}"})
         timeout_s = max(1, min(300, int(args.get("timeout") or 60)))
-        proc = subprocess.run(
-            ["/bin/bash", "-lc", command],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
+        res = run_shell_command(command, workdir, timeout_s)
         return json.dumps(
             {
-                "exit_code": int(proc.returncode),
-                "stdout": _truncate(proc.stdout or "", 10000),
-                "stderr": _truncate(proc.stderr or "", 4000),
+                "exit_code": res["exit_code"],
+                "stdout": _truncate(res["stdout"], 10000),
+                "stderr": _truncate(res["stderr"], 4000),
+                **({"error": f"command timed out after {timeout_s}s and was stopped"} if res["timed_out"] else {}),
             },
             ensure_ascii=False,
         )
