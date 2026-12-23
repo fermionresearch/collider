@@ -460,15 +460,16 @@ def _is_port_open(host: str, port: int) -> bool:
 
 
 def find_fermion_command() -> Optional[List[str]]:
-    """Locate the `fermion` command from fermion-research: on PATH, next to this Python, or as a module."""
-    exe = shutil.which("fermion")
-    if exe:
-        return [exe]
+    """Locate the `fermion` command from fermion-research: next to this Python, on PATH, or as a module."""
+    # Prefer the `fermion` installed next to this Python (same environment as Collider), then PATH.
     bindir = os.path.dirname(os.path.abspath(sys.executable))
     for name in ("fermion", "fermion.exe"):
         cand = os.path.join(bindir, name)
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return [cand]
+    exe = shutil.which("fermion")
+    if exe:
+        return [exe]
     try:
         import importlib.util
 

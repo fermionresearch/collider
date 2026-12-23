@@ -469,6 +469,14 @@ class TestDoctorAndAutostart(unittest.TestCase):
         self.assertFalse(rt["ok"])
         self.assertIn("not installed", rt["detail"])
 
+    def test_fermion_next_to_python_wins_over_path(self):
+        from collider_cli import client as client_mod
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other:
+            own = _write_fake_fermion(Path(td), AVAILABLE)
+            _write_fake_fermion(Path(other), AVAILABLE)
+            with mock.patch.object(client_mod.sys, "executable", str(Path(td, "python"))), self._env(other):
+                self.assertEqual(client_mod.find_fermion_command(), [str(own)])
+
     def test_autostart_failure_shows_reason_not_traceback(self):
         with tempfile.TemporaryDirectory() as td:
             _write_fake_fermion(Path(td), AVAILABLE, serve_ok=False)
