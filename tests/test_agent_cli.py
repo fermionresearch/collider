@@ -294,6 +294,15 @@ class TestToolLoop(unittest.TestCase):
         with mock.patch.object(client_mod.sys, "platform", "darwin"), mock.patch("platform.machine", return_value="arm64"):
             self.assertEqual(client_mod.local_cache_label("auto"), "Fermion-KV (Balanced)")
 
+    def test_ctx_parsing(self):
+        from collider_cli.client import parse_ctx_tokens
+        self.assertEqual(parse_ctx_tokens("1M"), 1048576)
+        self.assertEqual(parse_ctx_tokens("512K"), 524288)
+        self.assertEqual(parse_ctx_tokens("256k"), 262144)
+        self.assertEqual(parse_ctx_tokens("131k"), 131072)
+        with self.assertRaises(ValueError):
+            parse_ctx_tokens("big")
+
     def test_effort_xhigh_accepted(self):
         args = build_parser().parse_args(["cli", "--effort", "xhigh"])
         self.assertEqual(args.effort, "xhigh")

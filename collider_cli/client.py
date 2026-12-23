@@ -43,16 +43,21 @@ def parse_ctx_tokens(spec: Optional[str]) -> Optional[int]:
         "65k": 65536,
         "128k": 131072,
         "131k": 131072,
+        "256k": 262144,
+        "512k": 524288,
+        "1m": 1048576,
     }
     if s in named:
         return named[s]
     if s.endswith("k") and s[:-1].isdigit():
         return int(s[:-1]) * 1024
+    if s.endswith("m") and s[:-1].isdigit() and int(s[:-1]) > 0:
+        return int(s[:-1]) * 1024 * 1024
     if s.isdigit():
         val = int(s)
         if val >= 512:
             return val
-    raise ValueError(f"Invalid --ctx value {spec!r}. Valid examples: 32k, 65k, 131k.")
+    raise ValueError(f"Invalid --ctx value {spec!r}. Valid examples: 32k, 65k, 131k, 512k, 1M.")
 
 
 def resolve_kv_alias(kv_alias: str = "auto", ctx: Optional[str] = None) -> str:
