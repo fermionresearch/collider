@@ -14,7 +14,7 @@ from .client import (
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .tools import ToolRegistry, ToolSpec, register_builtin_tools
 
-__version__ = "1.0.10"
+__version__ = "1.0.11"
 
 __all__ = [
     "__version__",

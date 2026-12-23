@@ -88,7 +88,7 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--no-spec",
         action="store_true",
-        help="Disable speculative decoding when auto-starting `fermion serve` (Apple silicon; NVIDIA GPUs decode without it)",
+        help="Disable speculative decoding (the draft head) when auto-starting `fermion serve`; output is the same either way",
     )
     p.add_argument(
         "--no-autostart",
