@@ -97,6 +97,8 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--effort", default="medium", choices=list(EFFORT_CHOICES), help="Reasoning effort: none, low, medium, high, xhigh (default: medium)")
     p.add_argument("--temp", type=float, default=0.4, help="Sampling temperature (default: 0.4)")
     p.add_argument("--max-tokens", type=int, default=16384, help="Max completion tokens (default: 16384)")
+    p.add_argument("--max-steps", type=int, default=50,
+                   help="Most tool steps in one turn before Collider asks the model to wrap up (default: 50)")
     p.add_argument("--hide-thinking", dest="show_thinking", action="store_false",
                    help="Do not show the model's thinking (shown dimmed by default; /think toggles it)")
     p.add_argument("--show-thinking", dest="show_thinking", action="store_true", help=argparse.SUPPRESS)
@@ -367,6 +369,7 @@ def _cmd_run(args) -> int:
             show_thinking=bool(args.show_thinking),
             system_prompt=args.system,
             allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
+            max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
         )
     except RuntimeError as exc:
         print(f"✗ {exc}", file=sys.stderr)

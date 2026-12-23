@@ -20,6 +20,37 @@ from typing import Any, Callable, Dict, List, Optional
 
 MAX_TOOL_OUTPUT_CHARS = 16000
 MAX_READ_BYTES = 8 * 1024 * 1024
+MAX_FULL_READ_BYTES = 2 * 1024 * 1024  # larger files are read line by line, never whole
+MAX_COUNT_SCAN_CHARS = 256 * 1024 * 1024  # past this, read_file stops counting lines
+
+_MAGIC = [
+    (b"\x89PNG\r\n\x1a\n", "PNG image"), (b"\xff\xd8\xff", "JPEG image"), (b"GIF8", "GIF image"),
+    (b"%PDF", "PDF document"), (b"PK\x03\x04", "ZIP archive (or docx/xlsx/jar/wheel)"), (b"\x1f\x8b", "gzip data"),
+    (b"\x7fELF", "ELF executable"), (b"\xcf\xfa\xed\xfe", "Mach-O executable"), (b"SQLite format 3", "SQLite database"),
+    (b"BZh", "bzip2 data"), (b"\xfd7zXZ", "xz data"), (b"7z\xbc\xaf", "7-Zip archive"), (b"RIFF", "RIFF (WAV/AVI/WebP)"),
+    (b"OggS", "Ogg audio"), (b"fLaC", "FLAC audio"), (b"ID3", "MP3 audio"), (b"\x00asm", "WebAssembly"),
+    (b"\x93NUMPY", "NumPy array"), (b"MZ", "Windows executable"),
+]
+
+
+def _binary_kind(head: bytes) -> str:
+    for sig, name in _MAGIC:
+        if head.startswith(sig):
+            return name
+    if len(head) > 12 and head[4:8] == b"ftyp":
+        return "MP4/MOV video"
+    return ""
+
+
+def _looks_binary(head: bytes) -> bool:
+    if not head:
+        return False
+    if head.startswith((b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf")):
+        return False  # text with a byte-order mark
+    if b"\x00" in head or _binary_kind(head):
+        return True
+    ctrl = sum(1 for c in head if c < 9 or 13 < c < 32)
+    return ctrl > len(head) * 0.1
 
 
 @dataclass
@@ -112,14 +143,26 @@ class ToolRegistry:
             sig = inspect.signature(fn)
             accepts_base_dir = "base_dir" in sig.parameters
 
+            takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            accepted = {n for n, p in sig.parameters.items()
+                        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)}
+            required = [n for n, p in sig.parameters.items()
+                        if p.default is inspect.Parameter.empty and n not in ("base_dir", "workdir", "_ctx")
+                        and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)]
+
             def _wrapper(args: Dict[str, Any], base_dir: str) -> str:
-                call_kwargs = dict(args)
+                call_kwargs = dict(args) if takes_any else {k: v for k, v in args.items() if k in accepted}
+                missing = [n for n in required if n not in call_kwargs]
+                if missing:
+                    return json.dumps({"error": f"{t_name} needs the argument(s): {', '.join(missing)}"})
                 if accepts_base_dir and "base_dir" not in call_kwargs:
                     call_kwargs["base_dir"] = base_dir
                 res = fn(**call_kwargs)
                 if isinstance(res, str):
                     return res
-                return json.dumps(res, ensure_ascii=False)
+                if res is None:
+                    return json.dumps({"ok": True})
+                return json.dumps(res, ensure_ascii=False, default=str)
 
             self.register(
                 ToolSpec(
@@ -153,8 +196,16 @@ class ToolRegistry:
         if not isinstance(args, dict):
             return json.dumps({"error": f"Arguments for {name} must be a JSON object, got {type(args).__name__}"})
         try:
-            out = spec.handler(args, base_dir)
-            return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+            if spec.source == "custom":
+                out = _call_with_timeout(spec.handler, args, base_dir, name)
+            else:
+                out = spec.handler(args, base_dir)
+            if out is None:
+                return json.dumps({"ok": True})
+            out = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, default=str)
+            if len(out) > 4 * MAX_TOOL_OUTPUT_CHARS and spec.source != "builtin":
+                out = truncate_lines(out, 4 * MAX_TOOL_OUTPUT_CHARS, f"{name} output")
+            return out
         except subprocess.TimeoutExpired:
             return json.dumps({"error": f"Tool {name} timed out"})
         except Exception as exc:
@@ -196,6 +247,41 @@ class ToolRegistry:
         except Exception as exc:
             raise RuntimeError(f"Could not load tool module {target!r}: {type(exc).__name__}: {exc}") from None
         return sorted(set(self._tools.keys()) - before)
+
+
+def _custom_tool_timeout() -> float:
+    try:
+        v = float(os.environ.get("COLLIDER_TOOL_TIMEOUT", ""))
+        return v if v > 0 else 600.0
+    except ValueError:
+        return 600.0
+
+
+def _call_with_timeout(handler, args: Dict[str, Any], base_dir: str, name: str) -> Any:
+    """Run a plugin tool, but stop waiting for it after COLLIDER_TOOL_TIMEOUT seconds (default 600).
+
+    Python cannot stop a running function, so a tool that hangs keeps running in the background; the model gets an
+    error and the session goes on instead of freezing. Ctrl-C still returns to the prompt at once.
+    """
+    import threading
+
+    box: Dict[str, Any] = {}
+
+    def run():
+        try:
+            box["out"] = handler(args, base_dir)
+        except BaseException as exc:  # handed to the caller below
+            box["exc"] = exc
+
+    t = threading.Thread(target=run, name=f"collider-tool-{name}", daemon=True)
+    t.start()
+    limit = _custom_tool_timeout()
+    t.join(limit)
+    if t.is_alive():
+        return json.dumps({"error": f"Tool {name} did not finish within {limit:.0f}s; Collider stopped waiting for it"})
+    if "exc" in box:
+        raise box["exc"]
+    return box.get("out")
 
 
 def _alias_collider_cli() -> None:
@@ -264,15 +350,66 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-MAX_CAPTURE_BYTES = 2 * 1024 * 1024  # per stream; a command that prints more is stopped
+MAX_CAPTURE_BYTES = 64 * 1024 * 1024  # per stream; a command that prints more than this is stopped
+KEEP_HEAD_BYTES = 256 * 1024  # what is kept of a long output: its start and its end
+KEEP_TAIL_BYTES = 256 * 1024
+
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def clean_terminal_text(text: str) -> str:
+    """What a terminal would show: no colour codes, and a line redrawn with \\r (a progress bar) keeps its last state."""
+    if not text:
+        return text
+    text = _ANSI_RE.sub("", text)
+    if "\r" in text:
+        lines = []
+        for ln in text.split("\n"):
+            if ln.endswith("\r"):
+                ln = ln.rstrip("\r")
+            if "\r" in ln:
+                parts = [x for x in ln.split("\r")]
+                ln = next((x for x in reversed(parts) if x.strip()), "")
+            lines.append(ln)
+        text = "\n".join(lines)
+    return text.replace("\x08", "").replace("\x07", "")
+
+
+def truncate_lines(text: str, limit: int, what: str = "output") -> str:
+    """Shorten text to about `limit` chars by keeping whole lines from its start and its end, and say what was cut."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    head_budget, tail_budget = int(limit * 0.4), int(limit * 0.6)
+    head: List[str] = []
+    used = 0
+    for ln in lines:
+        if used + len(ln) + 1 > head_budget:
+            break
+        head.append(ln)
+        used += len(ln) + 1
+    tail: List[str] = []
+    used = 0
+    for ln in reversed(lines[len(head):]):
+        if used + len(ln) + 1 > tail_budget:
+            break
+        tail.append(ln)
+        used += len(ln) + 1
+    tail.reverse()
+    if not head and not tail:  # one enormous line
+        return f"{text[:head_budget]}\n[... {len(text) - head_budget - tail_budget} chars cut ...]\n{text[-tail_budget:]}"
+    cut = len(lines) - len(head) - len(tail)
+    cut_chars = len(text) - sum(len(x) + 1 for x in head) - sum(len(x) + 1 for x in tail)
+    note = f"[... {cut} lines ({cut_chars} chars) of {what} cut here ...]"
+    return "\n".join(head + [note] + tail)
 
 
 def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: int = MAX_CAPTURE_BYTES) -> Dict[str, Any]:
     """Run a shell command with no stdin, in its own process group.
 
-    Output is read as it arrives and capped at max_bytes per stream: a command that floods its output is stopped
-    instead of filling memory. On timeout or Ctrl-C (KeyboardInterrupt) the whole process group is stopped; Ctrl-C
-    is then re-raised.
+    Output is read as it arrives. Only its start and its end are kept, so a command that prints a lot still finishes
+    normally; a command that prints more than max_bytes on one stream (an endless flood) is stopped. On timeout or
+    Ctrl-C (KeyboardInterrupt) the whole process group is stopped; Ctrl-C is then re-raised.
     """
     import threading
 
@@ -280,24 +417,37 @@ def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: i
     popen_kw: Dict[str, Any] = dict(cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if os.name == "posix":
         popen_kw["start_new_session"] = True
+    env = dict(os.environ)
+    # No pager, no colour, no prompts: there is no terminal on the other end.
+    env.update({"PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb", "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0",
+                "DEBIAN_FRONTEND": "noninteractive", "PIP_NO_INPUT": "1", "PYTHONUNBUFFERED": "1"})
+    popen_kw["env"] = env
     if bash:
-        proc = subprocess.Popen([bash, "-lc", command], **popen_kw)
+        proc = subprocess.Popen([bash, "-c", command], **popen_kw)
     else:
         proc = subprocess.Popen(command, shell=True, **popen_kw)
-    bufs = {"out": bytearray(), "err": bytearray()}
+    keep_head = min(KEEP_HEAD_BYTES, max_bytes // 2)
+    keep_tail = min(KEEP_TAIL_BYTES, max_bytes - keep_head)
+    state = {k: {"head": bytearray(), "tail": bytearray(), "total": 0} for k in ("out", "err")}
     flooded = threading.Event()
 
     def _pump(stream, key):
+        st = state[key]
         try:
             while True:
                 chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
                 if not chunk:
                     break
-                b = bufs[key]
-                room = max_bytes - len(b)
+                st["total"] += len(chunk)
+                room = keep_head - len(st["head"])
                 if room > 0:
-                    b.extend(chunk[:room])
-                if len(chunk) > room:
+                    st["head"].extend(chunk[:room])
+                    chunk = chunk[room:]
+                if chunk:
+                    st["tail"].extend(chunk)
+                    if len(st["tail"]) > keep_tail:
+                        del st["tail"][: len(st["tail"]) - keep_tail]
+                if st["total"] > max_bytes:
                     flooded.set()
                     break
         except (OSError, ValueError):
@@ -323,17 +473,37 @@ def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: i
         _kill_process_tree(proc)
         raise
     for t in th:
-        t.join(timeout=2.0)
-    dec = lambda b: bytes(b).decode("utf-8", errors="replace")
-    out, err = dec(bufs["out"]), dec(bufs["err"])
+        # A background job (`server &`) can keep the pipes open after the shell exits: do not wait for it.
+        t.join(timeout=1.0)
+    for t, s in zip(th, (proc.stdout, proc.stderr)):
+        if t.is_alive():
+            continue  # closing would wait for the background job; the reader ends when it does
+        try:
+            s.close()
+        except Exception:
+            pass
+
+    def _text(key: str) -> str:
+        st = state[key]
+        dec = lambda b: bytes(b).decode("utf-8", errors="replace")
+        if not st["tail"]:
+            return dec(st["head"])
+        dropped = st["total"] - len(st["head"]) - len(st["tail"])
+        if dropped <= 0:
+            return dec(st["head"] + st["tail"])
+        return f"{dec(st['head'])}\n[... {dropped} bytes cut here ...]\n{dec(st['tail'])}"
+
+    out, err = _text("out"), _text("err")
     if flooded.is_set():
-        err += f"\n[output passed {max_bytes // (1024 * 1024)} MB; the command was stopped]"
+        err += f"\n[output passed {max_bytes} bytes; the command was stopped]"
     return {
         "exit_code": None if (timed_out or flooded.is_set()) else proc.returncode,
         "stdout": out,
         "stderr": err,
         "timed_out": timed_out,
         "flooded": flooded.is_set(),
+        "stdout_bytes": state["out"]["total"],
+        "stderr_bytes": state["err"]["total"],
     }
 
 
@@ -346,22 +516,64 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             return json.dumps({"error": f"File not found: {p}"})
         if p.is_dir():
             return json.dumps({"error": f"Path is a directory, use list_dir: {p}"})
-        start, end = args.get("start_line"), args.get("end_line")
+        if not p.is_file():
+            return json.dumps({"error": f"Not a regular file (device, pipe or socket): {p}"})
+        try:
+            start = int(args["start_line"]) if args.get("start_line") is not None else None
+            end = int(args["end_line"]) if args.get("end_line") is not None else None
+        except (TypeError, ValueError):
+            return json.dumps({"error": "start_line and end_line must be integers"})
         size = p.stat().st_size
-        if size > MAX_READ_BYTES and start is None and end is None:
-            return json.dumps({"error": f"File is {size} bytes; read it in parts with start_line and end_line: {p}"})
         with p.open("rb") as fh:
-            head = fh.read(4096)
-        if b"\x00" in head:
-            return json.dumps({"error": f"Binary file, not text: {p} ({size} bytes)"})
-        text = p.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
-        if start is not None or end is not None:
-            s_idx = max(0, int(start or 1) - 1)
-            e_idx = int(end) if end is not None else len(lines)
-            sliced = lines[s_idx:e_idx]
-            return _truncate("\n".join(f"{s_idx + i + 1}: {ln}" for i, ln in enumerate(sliced)))
-        return _truncate(text)
+            head = fh.read(8192)
+        if _looks_binary(head):
+            kind = _binary_kind(head)
+            return json.dumps({"error": f"Binary file, not text: {p} ({size} bytes{', ' + kind if kind else ''}). "
+                                        "Use the terminal (for example `file`, `xxd | head`, or a Python script) to inspect it."})
+        if start is None and end is None:
+            if size <= MAX_FULL_READ_BYTES:
+                enc0 = "utf-16" if head.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+                text = p.read_text(encoding=enc0, errors="replace")
+                if len(text) <= MAX_TOOL_OUTPUT_CHARS:
+                    return text
+            # Too long to return whole: show the first lines and say how to read the rest.
+            start, end, partial = 1, None, True
+        else:
+            partial = False
+        s_idx = max(0, (start or 1) - 1)
+        e_idx = end if end is not None else None
+        out_lines: List[str] = []
+        used = 0
+        n_lines = 0
+        last_shown = s_idx
+        enc = "utf-16" if head.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        scanned = 0
+        with p.open("r", encoding=enc, errors="replace", newline=None) as fh:
+            for i, ln in enumerate(fh):
+                n_lines = i + 1
+                scanned += len(ln)
+                if i < s_idx or (e_idx is not None and i >= e_idx) or used > MAX_TOOL_OUTPUT_CHARS:
+                    if (e_idx is not None and i >= e_idx and not partial) or (i >= s_idx and scanned > MAX_COUNT_SCAN_CHARS):
+                        n_lines = None  # stopped early; total unknown
+                        break
+                    continue
+                ln = ln.rstrip("\n")
+                if len(ln) > 2000:
+                    ln = ln[:2000] + f" [... line is {len(ln)} chars long, cut ...]"
+                entry = f"{i + 1}: {ln}"
+                if used + len(entry) + 1 > MAX_TOOL_OUTPUT_CHARS and out_lines:
+                    used = MAX_TOOL_OUTPUT_CHARS + 1
+                    continue
+                out_lines.append(entry)
+                used += len(entry) + 1
+                last_shown = i + 1
+        body = "\n".join(out_lines) if out_lines else "(no lines in that range)"
+        want_end = e_idx if e_idx is not None else n_lines
+        if want_end is not None and last_shown < want_end:
+            total = f" of {n_lines}" if n_lines else ""
+            body += (f"\n[showing lines {s_idx + 1}-{last_shown}{total} ({size} bytes in the file). "
+                     f"Read more with start_line={last_shown + 1}, or use search_files to find what you need.]")
+        return body
 
     def _write_file(args: Dict[str, Any], base_dir: str) -> str:
         p = _resolve_path(str(args.get("path", "")), base_dir)
@@ -395,28 +607,46 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             return json.dumps({"error": f"Directory not found: {p}"})
         if not p.is_dir():
             return json.dumps({"error": f"Not a directory: {p}"})
-        max_depth = max(1, min(3, int(args.get("max_depth") or 1)))
+        try:
+            max_depth = max(1, min(3, int(args.get("max_depth") or 1)))
+        except (TypeError, ValueError):
+            max_depth = 1
+        limit = 250
         entries: List[str] = []
+        more = 0
 
         def walk(cur: Path, depth: int):
-            if len(entries) >= 250:
-                return
+            nonlocal more
             try:
                 items = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
-            except OSError:
+            except OSError as exc:
+                entries.append(f"{cur.relative_to(p)}/ [cannot list: {exc.strerror or exc}]")
                 return
             for it in items:
                 if it.name.startswith(".") and depth > 1:
                     continue
+                if len(entries) >= limit:
+                    more += 1
+                    continue
                 rel = str(it.relative_to(p))
+                if it.is_symlink():
+                    try:
+                        target = os.readlink(it)
+                    except OSError:
+                        target = "?"
+                    kind = "/" if it.is_dir() else ("" if it.exists() else " (broken link)")
+                    entries.append(f"{rel}{kind} -> {target}")
+                    continue  # never walk into links: they can loop or leave the folder
                 entries.append(rel + ("/" if it.is_dir() else ""))
                 if it.is_dir() and depth < max_depth and it.name not in (".git", ".venv", "node_modules", "__pycache__"):
                     walk(it, depth + 1)
-                if len(entries) >= 250:
-                    return
 
         walk(p, 1)
-        return "\n".join(entries) if entries else "(empty directory)"
+        if not entries:
+            return "(empty directory)"
+        if more:
+            entries.append(f"[... {more} more entries not shown; list a subdirectory, or use search_files or the terminal (find) to narrow down]")
+        return "\n".join(entries)
 
     def _search_files(args: Dict[str, Any], base_dir: str) -> str:
         pattern = str(args.get("pattern", ""))
@@ -426,38 +656,89 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         glob_pat = args.get("glob")
         if not root.exists():
             return json.dumps({"error": f"Path not found: {root}"})
+        # Paths inside the workspace are shown relative to it: shorter, and ready to pass to read_file.
+        real_base = os.path.realpath(base_dir)
+        try:
+            shown_root = os.path.relpath(root, real_base)
+            if shown_root.startswith(".."):
+                shown_root = str(root)
+        except ValueError:
+            shown_root = str(root)
+        literal = False
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            literal = True  # not a valid regex: search for the text as written
+            rx = re.compile(re.escape(pattern))
+        note = "(pattern is not a valid regular expression; searched for it as plain text)\n" if literal else ""
         rg = shutil.which("rg")
         if rg:
-            cmd = [rg, "-n", "--max-count", "50", "--color", "never"]
+            cmd = [rg, "-n", "--max-count", "50", "--color", "never", "--max-columns", "300"]
+            if literal:
+                cmd.append("-F")
             if glob_pat:
                 cmd.extend(["-g", str(glob_pat)])
-            cmd.extend(["-e", pattern, "--", str(root)])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            cmd.extend(["-e", pattern, "--", shown_root])
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                                      cwd=real_base, encoding="utf-8", errors="replace")
+            except subprocess.TimeoutExpired:
+                return json.dumps({"error": "search took longer than 60s; search a smaller folder or use a glob"})
             out = (proc.stdout or "").strip()
             if proc.returncode == 2 and not out:
                 return json.dumps({"error": (proc.stderr or "search failed").strip()[:500]})
-            return _truncate(out) if out else "(no matches)"
-        rx = re.compile(pattern)
+            return note + (truncate_lines(out, MAX_TOOL_OUTPUT_CHARS, "matches") if out else "(no matches)")
         hits: List[str] = []
-        files = [root] if root.is_file() else root.rglob("*")
-        for f in files:
-            if len(hits) >= 100:
+        skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".tox", "dist", "build"}
+        t_end = time.monotonic() + 60
+        scanned = 0
+        stopped = ""
+
+        def files():
+            if root.is_file():
+                yield root
+                return
+            for dirpath, dirnames, filenames in os.walk(root):  # does not follow symlinked folders
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not d.startswith("."))
+                for fn in sorted(filenames):
+                    yield Path(dirpath) / fn
+
+        for f in files():
+            if len(hits) >= 200:
+                stopped = "[stopped at 200 matches; narrow the pattern, path or glob]"
                 break
-            if not f.is_file():
-                continue
-            if any(part in (".git", ".venv", "node_modules", "__pycache__") for part in f.parts):
-                continue
-            if glob_pat and not fnmatch.fnmatch(f.name, str(glob_pat)):
+            if time.monotonic() > t_end:
+                stopped = f"[stopped after 60s and {scanned} files; search a smaller folder or use a glob]"
+                break
+            if glob_pat and not (fnmatch.fnmatch(f.name, str(glob_pat)) or fnmatch.fnmatch(str(f), str(glob_pat))):
                 continue
             try:
-                for ln_no, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                    if rx.search(line):
-                        hits.append(f"{f}:{ln_no}:{line[:200]}")
-                        if len(hits) >= 100:
-                            break
+                if not f.is_file() or f.stat().st_size > 20 * 1024 * 1024:
+                    continue
+                with f.open("rb") as fh:
+                    if _looks_binary(fh.read(4096)):
+                        continue
+                scanned += 1
+                with f.open("r", encoding="utf-8", errors="replace") as fh:
+                    per_file = 0
+                    for ln_no, line in enumerate(fh, 1):
+                        if rx.search(line):
+                            try:
+                                shown = os.path.relpath(f, real_base)
+                                if shown.startswith(".."):
+                                    shown = str(f)
+                            except ValueError:
+                                shown = str(f)
+                            hits.append(f"{shown}:{ln_no}:{line.rstrip()[:300]}")
+                            per_file += 1
+                            if per_file >= 50 or len(hits) >= 200:
+                                break
             except OSError:
                 continue
-        return _truncate("\n".join(hits)) if hits else "(no matches)"
+        body = "\n".join(hits) if hits else "(no matches)"
+        if stopped:
+            body += "\n" + stopped
+        return note + truncate_lines(body, MAX_TOOL_OUTPUT_CHARS, "matches")
 
     def _terminal(args: Dict[str, Any], base_dir: str) -> str:
         command = str(args.get("command", "")).strip()
@@ -466,17 +747,26 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         workdir = str(_resolve_path(str(args["workdir"]), base_dir)) if args.get("workdir") else base_dir
         if not Path(workdir).is_dir():
             return json.dumps({"error": f"workdir is not a directory: {workdir}"})
-        timeout_s = max(1, min(300, int(args.get("timeout") or 60)))
+        try:
+            timeout_s = max(1, min(600, int(args.get("timeout") or 120)))
+        except (TypeError, ValueError):
+            timeout_s = 120
         res = run_shell_command(command, workdir, timeout_s)
-        return json.dumps(
-            {
-                "exit_code": res["exit_code"],
-                "stdout": _truncate(res["stdout"], 10000),
-                "stderr": _truncate(res["stderr"], 4000),
-                **({"error": f"command timed out after {timeout_s}s and was stopped"} if res["timed_out"] else {}),
-            },
-            ensure_ascii=False,
-        )
+        out_txt = truncate_lines(clean_terminal_text(res["stdout"]), 10000, "stdout")
+        err_txt = truncate_lines(clean_terminal_text(res["stderr"]), 4000, "stderr")
+        payload: Dict[str, Any] = {"exit_code": res["exit_code"], "stdout": out_txt, "stderr": err_txt}
+        if res["timed_out"]:
+            payload["error"] = (
+                f"command did not finish within {timeout_s}s and was stopped (output so far is above). It may be "
+                "waiting for input (there is none: stdin is closed) or running forever, like a server. Run long jobs "
+                "in the background with output to a file (`cmd > out.log 2>&1 &`), or pass a larger timeout."
+            )
+        elif res["flooded"]:
+            payload["error"] = "command printed far too much output and was stopped; redirect its output to a file and search it"
+        elif len(res["stdout"]) > len(out_txt) or res["stdout_bytes"] > len(res["stdout"].encode("utf-8", "replace")):
+            payload["note"] = (f"stdout was {res['stdout_bytes']} bytes; only its start and end are shown. Redirect it "
+                               "to a file and use search_files or read_file with start_line/end_line to see the rest.")
+        return json.dumps(payload, ensure_ascii=False)
 
     core = [
         ToolSpec(
@@ -552,14 +842,15 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             name="terminal",
             description=(
                 f"Execute a local shell command ({'bash' if os.name == 'posix' else 'Windows cmd.exe'}) "
-                "and return stdout, stderr, and exit_code."
+                "and return stdout, stderr, and exit_code. There is no stdin and no terminal: commands that ask "
+                "for input get end-of-file. Long outputs are shortened to their start and end."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to run."},
                     "workdir": {"type": "string", "description": "Optional working directory."},
-                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 60)."},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 120, max 600)."},
                 },
                 "required": ["command"],
             },

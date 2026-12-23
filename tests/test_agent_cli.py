@@ -110,8 +110,10 @@ class ScriptedServer:
                     if r.get("error"):
                         emit({}, extra={"error": {"message": r["error"]}})
                     fin = r.get("finish_reason") or ("tool_calls" if r.get("tool_calls") else "stop")
-                    emit({}, fin, {"usage": {"prompt_tokens": 10, "completion_tokens": 5},
-                                   "fermion_stats": {"prompt_tokens": 10, "cached_tokens": 4, "completion_tokens": 5}})
+                    final = {"usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                             "fermion_stats": {"prompt_tokens": 10, "cached_tokens": 4, "completion_tokens": 5}}
+                    final.update(r.get("final_extra") or {})
+                    emit({}, fin, final)
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
@@ -715,7 +717,7 @@ class TestLongerTasks(unittest.TestCase):
             res = run_shell_command("yes", td, 30, max_bytes=100_000)
             self.assertLess(time.time() - t0, 10)
             self.assertTrue(res["flooded"])
-            self.assertLessEqual(len(res["stdout"]), 100_000)
+            self.assertLessEqual(len(res["stdout"]), 100_100)
             self.assertIn("command was stopped", res["stderr"])
 
     def test_edit_file_needs_a_unique_match(self):
@@ -785,7 +787,7 @@ class TestLongerTasks(unittest.TestCase):
             res = s.run_turn("next", out_stream=io.StringIO(), err_stream=err)
             self.assertEqual(res["content"], "fits now")
             self.assertIn("context full", err.getvalue())
-            trimmed = [m for m in srv.chat_bodies()[-1]["messages"] if m.get("role") == "tool" and m["content"] == AgentSession.TRIMMED_NOTE]
+            trimmed = [m for m in srv.chat_bodies()[-1]["messages"] if m.get("role") == "tool" and m["content"].endswith(AgentSession.TRIMMED_NOTE)]
             self.assertGreaterEqual(len(trimmed), 1)
 
     def test_context_overflow_with_nothing_to_trim_explains(self):

@@ -28,6 +28,11 @@ _EFFORT_ALIASES = {"off": "none", "n": "none", "l": "low", "m": "medium", "h": "
 THINK_BAR = "┊"
 THINK_END = "└"
 
+# Loop breaker: the same tool call returning the same result this many times in one turn gets a note,
+# and at LOOP_STOP_AT the turn stops using tools and answers.
+LOOP_WARN_AT = 3
+LOOP_STOP_AT = 5
+
 # Seconds within which a second Ctrl-C at the prompt exits.
 CTRL_C_EXIT_WINDOW_S = 2.0
 
@@ -90,6 +95,15 @@ def build_system_prompt(
     cur_dir = cwd or os.getcwd()
     # Dynamic working directory placed strictly at the end for maximum server prefix cache reuse
     return f"{base}\nCurrent working directory: {cur_dir}"
+
+
+def _call_key(name: str, raw_args: Any) -> str:
+    """A tool call with its arguments in canonical form, so the same call always gives the same key."""
+    try:
+        a = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        return name + "\x00" + json.dumps(a, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        return name + "\x00" + str(raw_args)
 
 
 def _summarize_tool_call(name: str, raw_args: Any) -> str:
@@ -222,6 +236,98 @@ def extract_text_tool_calls(content: str, known_names: Optional[set] = None) -> 
     return calls
 
 
+# ---------------------------------------------------------------------------
+# Shell commands that write files
+# ---------------------------------------------------------------------------
+# The workspace guardrail asks before a tool changes files outside the directory Collider runs in. For the terminal
+# tool this is a best-effort reading of the command (redirections and the usual file-changing commands); it is a
+# guardrail against mistakes, not a sandbox.
+
+_REDIRECTS = {">", ">>", ">|", "&>", "&>>", "1>", "2>", "1>>", "2>>"}
+_ALL_ARGS_WRITE = {"rm", "rmdir", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "tee", "shred", "unlink", "mv"}
+_LAST_ARG_WRITE = {"cp", "ln", "install", "rsync", "scp"}
+_SEPARATORS = {"|", "||", "&&", ";", "&", "(", ")", "\n", "|&"}
+
+
+def _looks_like_path(tok: str) -> bool:
+    return bool(tok) and not tok.startswith("-") and (
+        "/" in tok or tok.startswith(("~", ".")) or tok in (".", "..")
+    )
+
+
+def shell_write_targets(command: str) -> List[str]:
+    """Paths a shell command would write to, as written in the command (best effort)."""
+    import shlex
+
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return []
+    targets: List[str] = []
+    seg: List[str] = []
+
+    def flush(seg: List[str]) -> None:
+        if not seg:
+            return
+        words = list(seg)
+        while words and (words[0] in ("sudo", "env", "nohup", "time", "command", "exec", "xargs")
+                         or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])):
+            words = words[1:]
+        if not words:
+            return
+        cmd = os.path.basename(words[0])
+        args = words[1:]
+        paths = [a for a in args if _looks_like_path(a) or (cmd in _ALL_ARGS_WRITE | _LAST_ARG_WRITE and not a.startswith("-"))]
+        if cmd in _ALL_ARGS_WRITE:
+            targets.extend(paths)
+        elif cmd in _LAST_ARG_WRITE and paths:
+            targets.append(paths[-1])
+        elif cmd in ("sed", "perl") and any(a == "-i" or a.startswith(("-i", "--in-place")) for a in args):
+            targets.extend(a for a in paths if _looks_like_path(a))
+        elif cmd == "dd":
+            targets.extend(a[3:] for a in args if a.startswith("of="))
+
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t in _REDIRECTS or (t.endswith(">") and t.rstrip(">").isdigit()):
+            if i + 1 < len(toks):
+                nxt = toks[i + 1]
+                if not nxt.startswith("&"):
+                    targets.append(nxt)
+                i += 2
+                continue
+        if t in _SEPARATORS or set(t) <= set("|&;()<>"):
+            flush(seg)
+            seg = []
+        else:
+            seg.append(t)
+        i += 1
+    flush(seg)
+    return [t for t in targets if t and t != "-"]
+
+
+def _is_scratch_path(path: str, workspace: Optional[str] = None) -> bool:
+    """Writes here never need asking: /dev/null and friends, and the system temp directory (unless the workspace
+    itself is in the temp directory, where other folders there may be other projects)."""
+    import tempfile
+
+    if path.startswith("/dev/"):
+        return True
+
+    def under(p: str, root: str) -> bool:
+        return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
+
+    ws = os.path.realpath(workspace) if workspace else None
+    for tmp in {"/tmp", "/var/tmp", "/private/tmp", os.path.realpath(tempfile.gettempdir())}:
+        t = os.path.realpath(tmp)
+        if under(path, t) and not (ws and under(ws, t)):
+            return True
+    return False
+
+
 def _format_stats_line(res: Dict[str, Any], color: bool) -> str:
     st = res.get("stats") or {}
     usage = res.get("usage") or {}
@@ -251,10 +357,11 @@ class AgentSession:
         effort: str = "medium",
         temperature: float = 0.4,
         max_tokens: int = 16384,
-        max_steps: int = 12,
+        max_steps: int = 50,
         show_thinking: bool = True,
         allow_outside_workspace: bool = False,
         confirm=None,
+        context_window: Optional[int] = None,
     ):
         self.client = client
         self.registry = registry
@@ -269,30 +376,56 @@ class AgentSession:
         self.allow_outside = bool(allow_outside_workspace)
         self.confirm = confirm  # callable(question) -> "y" | "a" | "n"; None means not interactive
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        self.context_window = int(context_window) if context_window else None
+        self._last_prompt_tokens = 0
+        self._last_prompt_chars = 0
+        schemas = registry.openai_schemas() if self.tools_enabled else []
+        self._schema_tokens = int(len(json.dumps(schemas)) / 3.0) if schemas else 0
 
     _WRITE_TOOLS = {"write_file": ("path",), "edit_file": ("path",), "delete_file": ("path",), "move_file": ("src", "dst")}
 
+    def _is_outside(self, raw_path: str, base: Optional[str] = None) -> Optional[str]:
+        """The resolved path when it is outside the workspace (symlinks followed), else None."""
+        root = os.path.realpath(self.cwd)
+        p = os.path.expanduser(os.path.expandvars(raw_path))
+        p = os.path.realpath(p if os.path.isabs(p) else os.path.join(base or self.cwd, p))
+        if p == root or p.startswith(root.rstrip(os.sep) + os.sep):
+            return None
+        return p
+
     def _outside_paths(self, fn_name: str, raw_args: Any) -> List[str]:
-        """Paths a file-changing tool would touch outside the workspace (the directory Collider runs in)."""
-        keys = self._WRITE_TOOLS.get(fn_name)
-        if not keys:
-            return []
+        """Paths a file-changing tool (or a shell command that writes) would touch outside the workspace."""
         try:
             a = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
         except Exception:
             return []
         if not isinstance(a, dict):
             return []
-        root = os.path.realpath(self.cwd)
+        if fn_name == "terminal" and self.registry is not None and getattr(self.registry.get("terminal"), "source", "") == "builtin":
+            cmd = a.get("command")
+            if not isinstance(cmd, str):
+                return []
+            wd = a.get("workdir")
+            base = self.cwd
+            if isinstance(wd, str) and wd:
+                base = os.path.realpath(os.path.join(self.cwd, os.path.expanduser(wd)))
+            out = []
+            for raw in shell_write_targets(cmd):
+                hit = self._is_outside(raw, base)
+                if hit and not _is_scratch_path(hit, self.cwd) and hit not in out:
+                    out.append(hit)
+            return out
+        keys = self._WRITE_TOOLS.get(fn_name)
+        if not keys:
+            return []
         out = []
         for k in keys:
             v = a.get(k)
             if not isinstance(v, str) or not v:
                 continue
-            p = os.path.expanduser(v)
-            p = os.path.realpath(p if os.path.isabs(p) else os.path.join(self.cwd, p))
-            if p != root and not p.startswith(root + os.sep):
-                out.append(p)
+            hit = self._is_outside(v)
+            if hit and not _is_scratch_path(hit, self.cwd):
+                out.append(hit)
         return out
 
     def _allowed_outside(self, fn_name: str, paths: List[str]) -> bool:
@@ -301,6 +434,8 @@ class AgentSession:
         if self.confirm is None:
             return False
         ans = self.confirm(f"{fn_name} wants to change {', '.join(paths)}, outside the workspace {self.cwd}. Allow? [y/N/a=always] ")
+        if ans is None:
+            raise KeyboardInterrupt
         ans = (ans or "").strip().lower()
         if ans in ("a", "always"):
             self.allow_outside = True
@@ -328,22 +463,90 @@ class AgentSession:
         self.messages.append({"role": "assistant", "content": self.INTERRUPTED_NOTE})
 
     TRIMMED_NOTE = "[earlier tool output removed to fit the context window]"
+    DROPPED_NOTE = "[Earlier messages in this conversation were removed to fit the context window.]"
+    SHORT_TOOL_CHARS = 400
+
+    def _msg_chars(self, msgs: Optional[List[Dict[str, Any]]] = None) -> int:
+        n = 0
+        for m in (self.messages if msgs is None else msgs):
+            n += len(str(m.get("content") or "")) + 16
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                n += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or "")) + 16
+        return n
+
+    def _estimate_tokens(self, extra_chars: int = 0) -> int:
+        """Prompt size in tokens, scaled from the last prompt the server measured."""
+        chars = self._msg_chars() + extra_chars
+        if self._last_prompt_tokens and self._last_prompt_chars:
+            ratio = self._last_prompt_chars / max(1, self._last_prompt_tokens - self._schema_tokens)
+            ratio = min(6.0, max(1.5, ratio))
+        else:
+            ratio = 3.0
+        return int(chars / ratio) + self._schema_tokens
+
+    def _turn_start(self) -> int:
+        """Index of the current turn's user message."""
+        for i in range(len(self.messages) - 1, -1, -1):
+            if self.messages[i].get("role") == "user":
+                return i
+        return len(self.messages)
 
     def _trim_old_tool_outputs(self, keep_last: int = 2) -> bool:
-        """Replace the oldest tool outputs (all but the last few) with a short note. False when nothing is left to trim."""
-        idx = [i for i, m in enumerate(self.messages) if m.get("role") == "tool" and m.get("content") != self.TRIMMED_NOTE]
+        """Shorten the oldest tool outputs (all but the last few). False when nothing is left to shorten."""
+        idx = [i for i, m in enumerate(self.messages)
+               if m.get("role") == "tool" and len(str(m.get("content") or "")) > self.SHORT_TOOL_CHARS + 120]
         if len(idx) <= keep_last:
             return False
         for i in idx[: max(1, (len(idx) - keep_last + 1) // 2)]:
-            self.messages[i] = dict(self.messages[i], content=self.TRIMMED_NOTE)
+            c = str(self.messages[i].get("content") or "")
+            self.messages[i] = dict(self.messages[i], content=c[: self.SHORT_TOOL_CHARS] + "\n" + self.TRIMMED_NOTE)
         return True
 
-    def _complete_fitting(self, tools_schema, on_th, on_ct, err):
-        """One model call; if the conversation no longer fits the context window, drop old tool output and retry."""
+    def _drop_oldest_turn(self) -> bool:
+        """Remove the oldest whole exchange (a user message and everything up to the next one), never the current turn."""
+        users = [i for i, m in enumerate(self.messages) if m.get("role") == "user"]
+        if len(users) < 2:
+            return False
+        start, end = users[0], users[1]
+        del self.messages[start:end]
+        first = self.messages[start]
+        if not str(first.get("content") or "").startswith(self.DROPPED_NOTE):
+            self.messages[start] = dict(first, content=f"{self.DROPPED_NOTE}\n\n{first.get('content') or ''}")
+        return True
+
+    def _compact(self, target_tokens: int) -> bool:
+        """Make the conversation fit in target_tokens: shorten old tool output, then drop the oldest exchanges."""
+        changed = False
+        while self._estimate_tokens() > target_tokens:
+            if self._trim_old_tool_outputs():
+                changed = True
+                continue
+            if self._drop_oldest_turn():
+                changed = True
+                continue
+            if self._trim_old_tool_outputs(keep_last=1):
+                changed = True
+                continue
+            break
+        return changed
+
+    def _complete_fitting(self, tools_schema, on_th, on_ct, err, extra: Optional[List[Dict[str, Any]]] = None):
+        """One model call that fits the context window: compact before sending when near the limit, and once more
+        (harder) if the server still says the prompt is too long."""
+        extra = extra or []
+        color = _use_color(err)
+        if self.context_window:
+            budget = int(self.context_window * 0.70)
+            if self._estimate_tokens(self._msg_chars(extra)) > budget and self._compact(budget):
+                err.write(_c(DIM, "  [context nearly full: shortened older tool output to make room]\n", color))
+                err.flush()
+        attempts = 0
         while True:
             try:
-                return self.client.stream_chat_completion(
-                    messages=self.messages,
+                msgs = self.messages + extra
+                res = self.client.stream_chat_completion(
+                    messages=msgs,
                     tools=tools_schema,
                     effort=self.effort,
                     temperature=self.temperature,
@@ -351,15 +554,29 @@ class AgentSession:
                     on_thinking=on_th,
                     on_content=on_ct,
                 )
+                pt = int((res.get("stats") or {}).get("prompt_tokens") or (res.get("usage") or {}).get("prompt_tokens") or 0)
+                if pt > 0:
+                    self._last_prompt_tokens = pt
+                    self._last_prompt_chars = self._msg_chars(msgs)
+                return res
             except RuntimeError as exc:
-                if "exceeds active context window" not in str(exc) and "context_length" not in str(exc):
+                msg = str(exc)
+                if "context window" not in msg and "context_length" not in msg:
                     raise
-                if not self._trim_old_tool_outputs():
+                attempts += 1
+                m = re.search(r"length (\d+) exceeds (?:active )?context window (\d+)", msg)
+                if m:
+                    self.context_window = int(m.group(2))
+                    self._last_prompt_tokens = int(m.group(1))
+                    self._last_prompt_chars = self._msg_chars(self.messages + extra)
+                target = int((self.context_window or 32768) * (0.6 if attempts == 1 else 0.4))
+                if attempts > 3 or not (self._compact(target) or self._trim_old_tool_outputs()
+                                        or self._drop_oldest_turn() or self._trim_old_tool_outputs(keep_last=1)):
                     raise RuntimeError(
                         "The conversation no longer fits in the model's context window. Type /clear to start over, "
                         "or restart the server with a larger --ctx."
                     ) from None
-                err.write(_c(DIM, "  [context full: removed older tool output and retried]\n", _use_color(err)))
+                err.write(_c(DIM, "  [context full: shortened older messages and retried]\n", color))
                 err.flush()
 
     def _repair_history(self) -> None:
@@ -395,9 +612,15 @@ class AgentSession:
         except KeyboardInterrupt:
             self._close_interrupted_turn(n_before)
             raise
-        except Exception:
-            # Failed turn (server error, lost connection): drop it so a retry starts clean.
-            del self.messages[n_before:]
+        except Exception as exc:
+            turn = self.messages[n_before + 1:]
+            if not any(m.get("role") == "tool" for m in turn):
+                # Failed before anything ran (server error, lost connection): drop it so a retry starts clean.
+                del self.messages[n_before:]
+            else:
+                # Tools already ran and may have changed files: keep what happened, close the turn.
+                self._repair_history()
+                self.messages.append({"role": "assistant", "content": f"(Stopped by an error before finishing: {exc})"})
             raise
 
     def _run_turn(self, *, interactive: bool, out_stream, err_stream) -> Dict[str, Any]:
@@ -407,8 +630,15 @@ class AgentSession:
         tools_schema = self.registry.openai_schemas() if self.tools_enabled else None
         used_tools: List[str] = []
         last_res: Dict[str, Any] = {}
+        repeats: Dict[str, int] = {}  # (call, result) -> times seen this turn
+        wrap_up: Optional[str] = None  # set when the turn must end: the reason, sent to the model with a last call
 
-        for step in range(self.max_steps):
+        for step in range(self.max_steps + 1):
+            if step == self.max_steps and wrap_up is None:
+                wrap_up = (f"[Collider: this turn has used its limit of {self.max_steps} tool steps. Do not call any "
+                           "more tools. Tell the user what you did, what you found, and what is left to do.]")
+                err.write(_c(YELLOW, f"  [reached the limit of {self.max_steps} tool steps; asking for a summary]\n", _use_color(err)))
+                err.flush()
             in_think = False
             started_content = False
             last_char = "\n"
@@ -479,16 +709,24 @@ class AgentSession:
                     return
                 write_content(chunk)
 
-            res = self._complete_fitting(tools_schema, on_th, on_ct, err)
+            extra = [{"role": "user", "content": wrap_up}] if wrap_up else None
+            res = self._complete_fitting(tools_schema, on_th, on_ct, err, extra=extra)
             last_res = res
             tcs = [tc for tc in (res.get("tool_calls") or []) if isinstance(tc, dict)]
+            if res.get("stuck"):
+                st = res["stuck"]
+                detail = st.get("detail") if isinstance(st, dict) else None
+                err.write(_c(YELLOW, f"  [the server stopped a repeating tool loop{': ' + str(detail) if detail else ''}]\n", _use_color(err)))
+                err.flush()
+            if wrap_up and tcs:
+                tcs = []  # the turn is over: tool calls after the wrap-up note are not run
             content = res.get("content") or ""
             text_calls: List[Dict[str, Any]] = []
 
             if holding and content:
                 # The whole answer looked like the start of a tool call: decide now.
                 known = set(self.registry.names()) if self.tools_enabled else None
-                text_calls = extract_text_tool_calls(content, known) if not tcs else []
+                text_calls = extract_text_tool_calls(content, known) if not tcs and not wrap_up else []
                 if not text_calls:
                     write_content(content)
                 elif self.tools_enabled:
@@ -553,7 +791,22 @@ class AgentSession:
                     is_err = tool_out.startswith('{"error"')
                     note = f"  ({len(tool_out)} chars, {ms:.0f}ms{', error' if is_err else ''})\n"
                     t_stream.write(_c(DIM, note, t_color))
+                    if outside and is_err and tool_out.startswith('{"error": "not allowed'):
+                        t_stream.write(_c(YELLOW, f"    blocked: {', '.join(outside)} is outside the workspace\n", t_color))
                     t_stream.flush()
+                    key = _call_key(fn_name, fn_args) + "\x00" + str(hash(tool_out))
+                    repeats[key] = repeats.get(key, 0) + 1
+                    if repeats[key] >= LOOP_STOP_AT and wrap_up is None:
+                        wrap_up = ("[Collider: you have made the same tool call with the same result "
+                                   f"{repeats[key]} times. Do not call any more tools. Give the user your answer with "
+                                   "what you have, and say plainly what you could not finish.]")
+                        t_stream.write(_c(YELLOW, f"  [{fn_name} returned the same result {repeats[key]} times: "
+                                                  "stopping tool use for this turn]\n", t_color))
+                        t_stream.flush()
+                    elif repeats[key] >= LOOP_WARN_AT:
+                        tool_out += (f"\n[Collider: this exact call has returned this exact result {repeats[key]} times "
+                                     "in this turn. Repeating it will not change anything. Try something different, or "
+                                     "answer with what you have.]")
                     self.messages.append(
                         {
                             "role": "tool",
@@ -570,8 +823,14 @@ class AgentSession:
                 content = content or ""
 
             if res.get("finish_reason") == "length":
-                write_content(("\n" if started_content and last_char != "\n" else "")
-                              + _c(YELLOW, f"[Stopped at the {self.max_tokens}-token limit; raise it with --max-tokens.]", color))
+                st = res.get("stats") or {}
+                used = int(st.get("prompt_tokens") or 0) + int(st.get("completion_tokens") or 0)
+                if self.context_window and used >= self.context_window - 64:
+                    note = (f"[Stopped: the context window ({self.context_window} tokens) is full. Older messages will be "
+                            "shortened on the next message; /clear starts over.]")
+                else:
+                    note = f"[Stopped at the {self.max_tokens}-token limit; raise it with --max-tokens.]"
+                write_content(("\n" if started_content and last_char != "\n" else "") + _c(YELLOW, note, color))
             if started_content and last_char != "\n":
                 out.write("\n")
             if interactive or os.environ.get("COLLIDER_SHOW_STATS") == "1":
@@ -580,8 +839,7 @@ class AgentSession:
             self.messages.append({"role": "assistant", "content": content})
             return {"ok": True, "content": content, "tools": used_tools, "steps": step + 1, "response": res}
 
-        err.write(_c(YELLOW, f"Reached the limit of {self.max_steps} tool steps in one turn.\n", _use_color(err)))
-        # Close the turn so the next message starts from a valid history.
+        # Not reached: the last step always ends the turn (tool calls after the wrap-up note are not run).
         self.messages.append({"role": "assistant", "content": last_res.get("content", "") or ""})
         return {"ok": True, "content": last_res.get("content", ""), "tools": used_tools, "steps": self.max_steps, "response": last_res}
 
@@ -633,8 +891,14 @@ def run_agent_session(
     interactive: Optional[bool] = None,
     input_fn=None,
     allow_outside_workspace: bool = False,
+    max_steps: int = 50,
 ) -> int:
     """Run one-shot or interactive REPL session."""
+    ctx = None
+    try:
+        ctx = int((server_status or {}).get("max_seq") or (server_status or {}).get("context_window") or 0) or None
+    except (TypeError, ValueError):
+        ctx = None
     session = AgentSession(
         client,
         registry,
@@ -644,17 +908,21 @@ def run_agent_session(
         show_thinking=show_thinking,
         system_prompt=system_prompt,
         allow_outside_workspace=allow_outside_workspace,
+        max_steps=max_steps,
+        context_window=ctx,
     )
     color = _use_color(sys.stdout)
     if interactive is None:
         interactive = one_shot_prompt is None and sys.stdin.isatty()
     read_line = input_fn or input
     if interactive:
-        def _confirm(q: str) -> str:
+        def _confirm(q: str) -> Optional[str]:
             try:
-                return read_line(_c(YELLOW, "  ? ", color) + q)
-            except (EOFError, KeyboardInterrupt):
+                return read_line("\n" + _c(YELLOW, "  ? ", color) + q)
+            except EOFError:
                 return "n"
+            except KeyboardInterrupt:
+                return None  # Ctrl-C at the question stops the turn
 
         session.confirm = _confirm
 

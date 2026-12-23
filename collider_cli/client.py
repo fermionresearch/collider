@@ -258,6 +258,7 @@ class ColliderClient:
         got_finish = False
         stats: Dict[str, Any] = {}
         usage: Dict[str, Any] = {}
+        stuck: Any = None
 
         try:
             try:
@@ -294,6 +295,7 @@ class ColliderClient:
                     "finish_reason": choice.get("finish_reason") or "stop",
                     "stats": obj.get("fermion_stats") or {},
                     "usage": obj.get("usage") or {},
+                    "stuck": obj.get("fermion_stuck"),
                     "ttft_s": round(time.perf_counter() - t_req, 3),
                     "total_s": round(time.perf_counter() - t_req, 3),
                 }
@@ -327,6 +329,8 @@ class ColliderClient:
                     raise RuntimeError(f"Server error: {_error_message(obj)}")
                 if obj.get("fermion_stats"):
                     stats = obj["fermion_stats"]
+                if obj.get("fermion_stuck"):
+                    stuck = obj["fermion_stuck"]
                 if obj.get("usage"):
                     usage = obj["usage"]
                 choices = obj.get("choices") or []
@@ -393,6 +397,7 @@ class ColliderClient:
             "finish_reason": finish_reason,
             "stats": stats,
             "usage": usage,
+            "stuck": stuck,
             "ttft_s": round((first_tok_t - t_req), 3) if first_tok_t is not None else round(t_end - t_req, 3),
             "total_s": round(t_end - t_req, 3),
         }

@@ -43,6 +43,16 @@ collider --kv fp16                    # FP16 (Standard) cache
 
 In a session, Ctrl-C stops the current answer or tool and returns to the prompt. Ctrl-C twice, Ctrl-D or `/exit` quits.
 
+One-shot mode exits with 0 when the task finished, 1 on an error (no server, a bad `--tool-module`), and 130 on Ctrl-C.
+
+## Longer tasks
+
+- **Workspace.** Tools change files only inside the directory Collider runs in. A write outside it (including through a symlink, or a shell command that writes there) asks first in an interactive session and is refused in one-shot mode. `--allow-outside-workspace` turns the question off. Reading outside the workspace, and writing to the system temp directory, never ask.
+- **Shell commands** run with no stdin and no terminal, so a command that waits for input gets end-of-file instead of hanging. Each command has a timeout (120 s by default, up to 600 s) and Ctrl-C stops it with everything it started. Colour codes and progress bars are cleaned up, and long output is cut to its start and end with a note saying how much was left out.
+- **Big files.** `read_file` returns the first part of a large file with its line count and reads any line range of a file of any size. Binary files are named (PNG, PDF, ZIP, ELF and more) instead of being dumped.
+- **Context window.** When the conversation gets close to the server's context window, Collider shortens older tool output first, then drops the oldest exchanges, so a long session keeps going instead of failing. `/clear` starts over.
+- **Loops and limits.** If the model makes the same tool call and gets the same result again and again, Collider tells it so and then asks for an answer. A turn can take up to 50 tool steps (`--max-steps`); at the limit the model summarizes what it did and what is left.
+
 ## Working on Collider itself
 
 This repository is the source of the `collider` that fermion-research installs. To change it, install your checkout in editable mode. It installs as `collider-dev`, so it never replaces the `collider` that comes with fermion-research:
