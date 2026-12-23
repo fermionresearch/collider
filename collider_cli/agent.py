@@ -522,6 +522,29 @@ HELP_TEXT = (
 )
 
 
+def read_pasted_lines(first: str, stream=None, wait_s: float = 0.03) -> str:
+    """Join lines that arrive in one burst (a multi-line paste) into one message.
+
+    A paste reaches input() one line at a time; lines still waiting on stdin right after the first are part of it.
+    """
+    import select
+
+    stream = stream or sys.stdin
+    lines = [first]
+    try:
+        while True:
+            r, _, _ = select.select([stream], [], [], wait_s)
+            if not r:
+                break
+            nxt = stream.readline() if stream is not sys.stdin else input("")
+            if nxt == "" and stream is not sys.stdin:
+                break
+            lines.append(nxt.rstrip("\n"))
+    except (EOFError, OSError, ValueError):
+        pass
+    return "\n".join(lines)
+
+
 def run_agent_session(
     client: ColliderClient,
     registry: Optional[ToolRegistry],
@@ -610,10 +633,12 @@ def run_agent_session(
             print("\n" + _c(DIM, "(Press Ctrl-C again to exit, or Ctrl-D / /exit)", color))
             continue
 
+        if interactive and input_fn is None:
+            line = read_pasted_lines(line)
         text = line.strip()
         if not text:
             continue
-        if text.startswith("/"):
+        if text.startswith("/") and "\n" not in text:
             parts = text.split()
             cmd = parts[0].lower()
             if cmd in ("/exit", "/quit", "/q"):

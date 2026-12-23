@@ -660,3 +660,40 @@ class TestDoctorAndAutostart(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(os.name == "posix", "pty")
+class TestPaste(unittest.TestCase):
+    def test_multiline_paste_is_one_message(self):
+        import pty, select as _sel
+        with ScriptedServer([{"content": "got it"}]) as srv:
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.execv(sys.executable, [sys.executable, "-c",
+                         f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); from collider_cli.cli import main; "
+                         f"sys.exit(main(['chat', '--no-autostart', '--base-url', {srv.base_url!r}]))"])
+            buf = b""
+
+            def until(pat, t=20):
+                nonlocal buf
+                end = time.time() + t
+                while time.time() < end:
+                    r, _, _ = _sel.select([fd], [], [], 0.1)
+                    if r:
+                        try:
+                            buf += os.read(fd, 4096)
+                        except OSError:
+                            return False
+                        if pat.encode() in buf:
+                            return True
+                return False
+
+            self.assertTrue(until("❯"))
+            os.write(fd, b"line one\rline two\rline three\r")
+            self.assertTrue(until("got it"))
+            os.write(fd, b"/exit\r")
+            until("Goodbye", 10)
+            os.waitpid(pid, 0)
+        bodies = srv.chat_bodies()
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(bodies[0]["messages"][-1]["content"], "line one\nline two\nline three")
