@@ -23,10 +23,11 @@ Fermion Research ships two complementary open-interface components:
 
 ```bash
 # 1. Install the Neutrino-2 local runtime + OpenAI API
-pip install fermion-research
+pip install -U fermion-research
 
 # 2. Install the open-source Collider CLI
-pip install -e .
+pip install "git+https://github.com/fermionresearch/collider"
+# or, from a clone: git clone https://github.com/fermionresearch/collider && cd collider && pip install -e .
 
 # 3. Start Neutrino-2 (or let `collider` auto-start it on demand)
 fermion serve neutrino-2
