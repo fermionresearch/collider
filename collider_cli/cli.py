@@ -91,7 +91,7 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Do not auto-spawn `fermion serve`; require an already-running server",
     )
-    p.add_argument("--effort", default="high", choices=["none", "low", "medium", "high"], help="Reasoning effort (default: high)")
+    p.add_argument("--effort", default="medium", choices=["none", "low", "medium", "high"], help="Reasoning effort (default: medium)")
     p.add_argument("--temp", type=float, default=0.4, help="Sampling temperature (default: 0.4)")
     p.add_argument("--max-tokens", type=int, default=16384, help="Max completion tokens (default: 16384)")
     p.add_argument("--show-thinking", action="store_true", help="Stream reasoning tokens before answers")

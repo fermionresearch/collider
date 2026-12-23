@@ -200,7 +200,7 @@ class ColliderClient:
         self,
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
-        effort: str = "high",
+        effort: str = "medium",
     ) -> Optional[dict]:
         payload: Dict[str, Any] = {"messages": messages, "reasoning_effort": effort}
         if tools:
@@ -212,7 +212,7 @@ class ColliderClient:
         *,
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
-        effort: str = "high",
+        effort: str = "medium",
         temperature: float = 0.4,
         max_tokens: int = 16384,
         on_thinking: Optional[Callable[[str], None]] = None,
@@ -402,7 +402,7 @@ def ensure_local_server(
     kv: str = "auto",
     ctx: Optional[str] = None,
     no_spec: bool = False,
-    effort: str = "high",
+    effort: str = "medium",
     quiet: bool = False,
     startup_timeout: float = 120.0,
 ) -> ManagedServer:

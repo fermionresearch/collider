@@ -132,7 +132,7 @@ class TestColliderOSS(unittest.TestCase):
             self.assertEqual(args.ctx, "131k")
             self.assertTrue(args.no_spec)
             self.assertEqual(args.max_tokens, 16384)
-            self.assertEqual(args.effort, "high")
+            self.assertEqual(args.effort, "medium")
         args_none = parser.parse_args(["cli", "--effort", "none"])
         self.assertEqual(args_none.effort, "none")
         self.assertEqual(kv_display_label("auto"), "Fermion-KV (Balanced)")
