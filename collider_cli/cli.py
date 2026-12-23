@@ -379,6 +379,12 @@ def _cmd_run(args) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            if _stream is not None and (getattr(_stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+                _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except Exception:
+            pass
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw:
         raw = ["cli"]

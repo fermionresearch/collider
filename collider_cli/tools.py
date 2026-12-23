@@ -269,7 +269,7 @@ def run_shell_command(command: str, workdir: str, timeout_s: float) -> Dict[str,
 
     On timeout or Ctrl-C (KeyboardInterrupt) the whole process group is stopped; Ctrl-C is then re-raised.
     """
-    bash = "/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")
+    bash = ("/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")) if os.name == "posix" else None
     popen_kw: Dict[str, Any] = dict(
         cwd=workdir,
         stdin=subprocess.DEVNULL,
@@ -514,7 +514,10 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         ),
         ToolSpec(
             name="terminal",
-            description="Execute a local shell command via bash and return stdout, stderr, and exit_code.",
+            description=(
+                f"Execute a local shell command ({'bash' if os.name == 'posix' else 'Windows cmd.exe'}) "
+                "and return stdout, stderr, and exit_code."
+            ),
             parameters={
                 "type": "object",
                 "properties": {

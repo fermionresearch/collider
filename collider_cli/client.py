@@ -609,6 +609,8 @@ def ensure_local_server(
             stdout=log_f,
             stderr=subprocess.STDOUT,
             start_new_session=(os.name == "posix"),
+            # Windows: its own process group, so a Ctrl-C in Collider does not also stop the server it started
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0,
         )
     except OSError as exc:
         log_f.close()
