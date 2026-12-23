@@ -85,7 +85,7 @@ Point Collider at any standard `mcpServers` JSON file (see `examples/mcp_servers
   "mcpServers": {
     "demo": {
       "command": "python3",
-      "args": ["examples/mcp_tool_example.py"]
+      "args": ["mcp_tool_example.py"]
     }
   }
 }
@@ -95,6 +95,12 @@ Point Collider at any standard `mcpServers` JSON file (see `examples/mcp_servers
 collider tools --mcp-config examples/mcp_servers.example.json
 collider --mcp-config examples/mcp_servers.example.json "Use mcp_add to sum 17 and 23"
 ```
+
+Relative paths in `command`, `args` and `cwd` are resolved against the config file's directory, so a config works from any directory.
+
+Each server can also set `timeout` (seconds per tool call, default 120), `startupTimeout` (seconds to start and list tools, default 30), `prefix` (register tools as `server__tool`) and `disabled`. `COLLIDER_MCP_TIMEOUT` and `COLLIDER_MCP_STARTUP_TIMEOUT` change the defaults for all servers.
+
+If a server fails to start, hangs or answers with malformed JSON-RPC, Collider prints one line naming the server and the reason, skips it and keeps the other servers. A tool call that times out comes back to the model as a tool error. MCP servers run in their own process group, so Ctrl-C in the terminal does not kill them mid-session, and Collider stops every MCP server and its child processes when it exits.
 
 ---
 

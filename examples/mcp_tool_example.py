@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Minimal zero-dependency MCP stdio server example for Fermion Collider.
 
-Attach this server with:
+Attach this server with (paths in the config are relative to the config file, so this works
+from any directory):
   collider tools --mcp-config examples/mcp_servers.example.json
   collider --mcp-config examples/mcp_servers.example.json "Add 17 and 23 using mcp_add"
 """
