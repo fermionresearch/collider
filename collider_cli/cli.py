@@ -96,7 +96,10 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--effort", default="medium", choices=list(EFFORT_CHOICES), help="Reasoning effort: none, low, medium, high, xhigh (default: medium)")
     p.add_argument("--temp", type=float, default=0.4, help="Sampling temperature (default: 0.4)")
     p.add_argument("--max-tokens", type=int, default=16384, help="Max completion tokens (default: 16384)")
-    p.add_argument("--show-thinking", action="store_true", help="Stream reasoning tokens before answers")
+    p.add_argument("--hide-thinking", dest="show_thinking", action="store_false",
+                   help="Do not show the model's thinking (shown dimmed by default; /think toggles it)")
+    p.add_argument("--show-thinking", dest="show_thinking", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(show_thinking=True)
     p.add_argument("--system", default=None, help="Custom system prompt")
     p.add_argument("--no-tools", action="store_true", help="Disable the built-in local tools (chat only)")
     p.add_argument("--all-tools", action="store_true", help="Enable extra tools (web_fetch, delete_file, move_file)")

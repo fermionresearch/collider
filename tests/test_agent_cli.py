@@ -293,6 +293,75 @@ class TestToolLoop(unittest.TestCase):
         self.assertIn("5-token limit", out.getvalue())
 
 
+class TestThinkingDisplay(unittest.TestCase):
+    def test_flags(self):
+        p = build_parser()
+        self.assertTrue(p.parse_args(["cli"]).show_thinking)
+        self.assertTrue(p.parse_args(["chat"]).show_thinking)
+        self.assertFalse(p.parse_args(["cli", "--hide-thinking"]).show_thinking)
+        self.assertFalse(p.parse_args(["chat", "--hide-thinking"]).show_thinking)
+        self.assertTrue(p.parse_args(["cli", "--show-thinking"]).show_thinking)
+        self.assertNotIn("--show-thinking", p._subparsers._group_actions[0].choices["cli"].format_help())
+
+    def test_thinking_shown_by_default_then_answer_and_stats(self):
+        with ScriptedServer([{"reasoning": "\nFirst idea.\nSecond idea.", "content": "The answer is 4."}]) as srv:
+            s = _session(srv, None)
+            out = io.StringIO()
+            s.run_turn("2+2?", interactive=True, out_stream=out, err_stream=out)
+        text = out.getvalue()
+        self.assertIn("thinking…", text)
+        self.assertIn("┊ First idea.\n", text)
+        self.assertIn("┊ Second idea.\n", text)
+        self.assertIn("thought for", text)
+        self.assertLess(text.index("thought for"), text.index("The answer is 4."))
+        self.assertIn("in (", text.splitlines()[-1])  # stats line last, on its own line
+        self.assertNotIn("Second idea.The answer", text)
+
+    def test_hidden_thinking(self):
+        with ScriptedServer([{"reasoning": "secret plan", "content": "ok"}]) as srv:
+            s = _session(srv, None, show_thinking=False)
+            out = io.StringIO()
+            s.run_turn("x", interactive=True, out_stream=out, err_stream=out)
+        self.assertNotIn("secret plan", out.getvalue())
+        self.assertNotIn("thinking…", out.getvalue())
+
+    def test_one_shot_thinking_goes_to_stderr(self):
+        with ScriptedServer([{"reasoning": "plan", "content": "ok"}]) as srv:
+            s = _session(srv, None)
+            out, err = io.StringIO(), io.StringIO()
+            s.run_turn("x", interactive=False, out_stream=out, err_stream=err)
+        self.assertEqual(out.getvalue().strip(), "ok")
+        self.assertIn("plan", err.getvalue())
+
+    def test_thinking_then_tool_call_display(self):
+        with tempfile.TemporaryDirectory() as td:
+            replies = [{"reasoning": "I should list the dir", "tool_calls": [{"name": "list_dir", "arguments": "{}"}]},
+                       {"reasoning": "now answer", "content": "Empty."}]
+            with ScriptedServer(replies) as srv:
+                s = _session(srv, _registry(), cwd=td)
+                out = io.StringIO()
+                s.run_turn("ls", interactive=True, out_stream=out, err_stream=out)
+        lines = out.getvalue().splitlines()
+        tool_line = [ln for ln in lines if "⚙ list_dir" in ln]
+        self.assertEqual(len(tool_line), 1)
+        self.assertTrue(tool_line[0].lstrip().startswith("⚙"))
+        self.assertEqual(out.getvalue().count("thought for"), 2)
+        self.assertIn("in (", lines[-1])
+
+    def test_ctrl_c_during_thinking(self):
+        def stream(self, **kw):
+            kw["on_thinking"]("thinking hard")
+            raise KeyboardInterrupt
+
+        with mock.patch.object(ColliderClient, "stream_chat_completion", stream):
+            with ScriptedServer([]) as srv:
+                s = _session(srv, None)
+                out = io.StringIO()
+                with self.assertRaises(KeyboardInterrupt):
+                    s.run_turn("x", interactive=True, out_stream=out, err_stream=out)
+        self.assertEqual([m["role"] for m in s.messages], ["system", "user"])
+
+
 class TestCtrlC(unittest.TestCase):
     def _run_repl(self, inputs, srv_replies=None, reg=None):
         it = iter(inputs)

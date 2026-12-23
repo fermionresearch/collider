@@ -24,6 +24,10 @@ RESET = "\033[0m"
 EFFORT_CHOICES = ("none", "low", "medium", "high", "xhigh")
 _EFFORT_ALIASES = {"off": "none", "n": "none", "l": "low", "m": "medium", "h": "high", "x": "xhigh", "max": "xhigh"}
 
+# Thinking is shown dimmed under a "thinking…" header, each line behind this bar.
+THINK_BAR = "┊"
+THINK_END = "└"
+
 # Seconds within which a second Ctrl-C at the prompt exits.
 CTRL_C_EXIT_WINDOW_S = 2.0
 
@@ -248,7 +252,7 @@ class AgentSession:
         temperature: float = 0.4,
         max_tokens: int = 16384,
         max_steps: int = 12,
-        show_thinking: bool = False,
+        show_thinking: bool = True,
     ):
         self.client = client
         self.registry = registry
@@ -324,23 +328,50 @@ class AgentSession:
                 out.write(f"\n{_c(CYAN, f'⚡ {self.client.model}', color)}\n")
                 out.flush()
 
+            th_out = out if interactive else err
+            th_color = _use_color(th_out)
+            th_state = {"at_line_start": True, "t0": 0.0, "chars": 0}
+
             def on_th(chunk: str):
                 nonlocal in_think
-                if not self.show_thinking:
+                if not self.show_thinking or not chunk:
                     return
                 if not in_think:
-                    out.write(_c(DIM, "  [thinking] ", color))
+                    chunk = chunk.lstrip("\n")
+                    if not chunk:
+                        return
+                    th_out.write(_c(DIM, f"  {THINK_BAR} thinking…", th_color) + "\n")
                     in_think = True
-                out.write(_c(DIM, chunk, color))
-                out.flush()
+                    th_state.update(at_line_start=True, t0=time.perf_counter(), chars=0)
+                th_state["chars"] += len(chunk)
+                parts = chunk.split("\n")
+                for i, piece in enumerate(parts):
+                    if i > 0:
+                        th_out.write("\n")
+                        th_state["at_line_start"] = True
+                    if piece:
+                        if th_state["at_line_start"]:
+                            th_out.write(_c(DIM, f"  {THINK_BAR} ", th_color))
+                            th_state["at_line_start"] = False
+                        th_out.write(_c(DIM, piece, th_color))
+                th_out.flush()
+
+            def end_thinking():
+                nonlocal in_think
+                if not in_think:
+                    return
+                in_think = False
+                if not th_state["at_line_start"]:
+                    th_out.write("\n")
+                secs = time.perf_counter() - th_state["t0"]
+                th_out.write(_c(DIM, f"  {THINK_END} thought for {secs:.1f}s", th_color) + "\n\n")
+                th_out.flush()
 
             def write_content(chunk: str):
-                nonlocal in_think, started_content, last_char
+                nonlocal started_content, last_char
                 if not chunk:
                     return
-                if in_think:
-                    out.write("\n")
-                    in_think = False
+                end_thinking()
                 started_content = True
                 out.write(chunk)
                 last_char = chunk[-1]
@@ -391,8 +422,7 @@ class AgentSession:
                     )
                     write_content(_c(YELLOW, note, color))
 
-            if in_think and not started_content:
-                out.write("\n")
+            end_thinking()
 
             if tcs and self.tools_enabled:
                 if started_content and last_char != "\n":
@@ -468,7 +498,7 @@ HELP_TEXT = (
     "  /clear              Reset conversation history\n"
     "  /tools              List registered built-in, custom, and MCP tools\n"
     "  /effort <level>     Set reasoning effort (none, low, medium, high, xhigh)\n"
-    "  /think [on|off]     Toggle streaming thinking display\n"
+    "  /think [on|off]     Show or hide the model's thinking (shown by default)\n"
     "  /status             Query server health and KV cache telemetry\n"
     "  /exit               Quit Collider (also Ctrl-D, or Ctrl-C twice)"
 )
@@ -483,7 +513,7 @@ def run_agent_session(
     effort: str = "medium",
     temperature: float = 0.4,
     max_tokens: int = 16384,
-    show_thinking: bool = False,
+    show_thinking: bool = True,
     system_prompt: Optional[str] = None,
     interactive: Optional[bool] = None,
     input_fn=None,
