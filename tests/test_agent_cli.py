@@ -99,6 +99,8 @@ class ScriptedServer:
                         emit({"content": r["content"][i:i + step]})
                         if r.get("delay"):
                             time.sleep(r["delay"])
+                    if r.get("drop"):
+                        return  # the server dies mid-answer: no finish_reason, no [DONE]
                     for idx, tc in enumerate(r.get("tool_calls", [])):
                         args = tc["arguments"]
                         # split arguments across deltas like real streaming servers do
@@ -276,6 +278,21 @@ class TestToolLoop(unittest.TestCase):
             self.assertEqual(len(s.messages), 1)
             s.run_turn("y", out_stream=io.StringIO(), err_stream=io.StringIO())
             self.assertEqual([m["role"] for m in s.messages], ["system", "user", "assistant"])
+
+    def test_server_dying_mid_answer_is_reported(self):
+        with ScriptedServer([{"content": "partial answ", "drop": True}, {"content": "ok"}]) as srv:
+            s = _session(srv, None)
+            with self.assertRaises(RuntimeError) as cm:
+                s.run_turn("x", out_stream=io.StringIO(), err_stream=io.StringIO())
+            self.assertIn("Lost connection", str(cm.exception))
+            self.assertEqual(len(s.messages), 1)  # the broken turn is not kept
+
+    def test_cache_label_on_nvidia(self):
+        from collider_cli import client as client_mod
+        with mock.patch.object(client_mod.sys, "platform", "linux"):
+            self.assertEqual(client_mod.local_cache_label("auto"), "BF16 cache")
+        with mock.patch.object(client_mod.sys, "platform", "darwin"), mock.patch("platform.machine", return_value="arm64"):
+            self.assertEqual(client_mod.local_cache_label("auto"), "Fermion-KV (Balanced)")
 
     def test_effort_xhigh_accepted(self):
         args = build_parser().parse_args(["cli", "--effort", "xhigh"])

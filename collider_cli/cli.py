@@ -24,6 +24,7 @@ from .client import (
     ensure_local_server,
     find_fermion_command,
     kv_display_label,
+    local_cache_label,
 )
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .tools import ToolRegistry, register_builtin_tools
@@ -304,7 +305,11 @@ def _cmd_doctor(args) -> int:
     checks.append({
         "check": "kv_modes",
         "ok": True,
-        "detail": ", ".join(f"{k}={kv_display_label(k)}" for k in KV_PUBLIC_CHOICES),
+        "detail": (
+            ", ".join(f"{k}={kv_display_label(k)}" for k in KV_PUBLIC_CHOICES)
+            if local_cache_label("auto") != "BF16 cache"
+            else "NVIDIA GPU: BF16 cache (--kv applies on Apple silicon only)"
+        ),
     })
     all_ok = all(c["ok"] for c in checks)
     if args.json:

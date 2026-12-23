@@ -72,6 +72,15 @@ def kv_display_label(kv_alias: str, ctx: Optional[str] = None) -> str:
     return _KV_LABELS.get(eff, "Fermion-KV (Balanced)")
 
 
+def local_cache_label(kv_alias: str, ctx: Optional[str] = None) -> str:
+    """The cache `fermion serve` will really use on this machine: Fermion-KV on Apple silicon, BF16 on NVIDIA."""
+    import platform
+
+    if sys.platform == "darwin" and platform.machine().lower() == "arm64":
+        return kv_display_label(kv_alias, ctx=ctx)
+    return "BF16 cache"
+
+
 def normalize_base_url(base_url: str) -> str:
     url = (base_url or DEFAULT_BASE_URL).strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
@@ -241,6 +250,7 @@ class ColliderClient:
         content_parts: List[str] = []
         tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
         finish_reason = "stop"
+        got_finish = False
         stats: Dict[str, Any] = {}
         usage: Dict[str, Any] = {}
 
@@ -289,12 +299,18 @@ class ColliderClient:
                 except (ConnectionError, OSError, http.client.HTTPException) as exc:
                     raise RuntimeError(f"Lost connection to the server at {self.base_url} ({exc})") from None
                 if not raw_line:
+                    if not got_finish:
+                        # the stream ended without [DONE] or a finish_reason: the server went away mid-answer
+                        raise RuntimeError(
+                            f"Lost connection to the server at {self.base_url}: it stopped before the answer finished"
+                        )
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or not line.startswith("data:"):
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    got_finish = True
                     break
                 try:
                     obj = json.loads(data_str)
@@ -314,6 +330,7 @@ class ColliderClient:
                 ch = choices[0]
                 if ch.get("finish_reason"):
                     finish_reason = ch["finish_reason"]
+                    got_finish = True
                 delta = ch.get("delta") or {}
                 rc = delta.get("reasoning_content")
                 if rc:
@@ -574,7 +591,7 @@ def ensure_local_server(
     ctx_str = f" · {str(ctx).upper()} ctx" if ctx else ""
     print(
         f"[collider] Starting `fermion serve {client.model}` "
-        f"({kv_display_label(kv, ctx=ctx)}{ctx_str}) on http://{client.host}:{client.port}/v1 ...",
+        f"({local_cache_label(kv, ctx=ctx)}{ctx_str}) on http://{client.host}:{client.port}/v1 ...",
         file=sys.stderr,
         flush=True,
     )
