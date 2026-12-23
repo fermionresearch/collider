@@ -104,6 +104,8 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--system", default=None, help="Custom system prompt")
     p.add_argument("--no-tools", action="store_true", help="Disable the built-in local tools (chat only)")
     p.add_argument("--all-tools", action="store_true", help="Enable extra tools (web_fetch, delete_file, move_file)")
+    p.add_argument("--allow-outside-workspace", action="store_true",
+                   help="Let tools change files outside the current directory without asking")
     p.add_argument(
         "--tool-module",
         action="append",
@@ -364,6 +366,7 @@ def _cmd_run(args) -> int:
             max_tokens=int(args.max_tokens),
             show_thinking=bool(args.show_thinking),
             system_prompt=args.system,
+            allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
         )
     except RuntimeError as exc:
         print(f"✗ {exc}", file=sys.stderr)

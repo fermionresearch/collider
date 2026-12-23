@@ -253,6 +253,8 @@ class AgentSession:
         max_tokens: int = 16384,
         max_steps: int = 12,
         show_thinking: bool = True,
+        allow_outside_workspace: bool = False,
+        confirm=None,
     ):
         self.client = client
         self.registry = registry
@@ -264,7 +266,46 @@ class AgentSession:
         self.max_tokens = int(max_tokens)
         self.max_steps = int(max_steps)
         self.show_thinking = bool(show_thinking)
+        self.allow_outside = bool(allow_outside_workspace)
+        self.confirm = confirm  # callable(question) -> "y" | "a" | "n"; None means not interactive
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+
+    _WRITE_TOOLS = {"write_file": ("path",), "edit_file": ("path",), "delete_file": ("path",), "move_file": ("src", "dst")}
+
+    def _outside_paths(self, fn_name: str, raw_args: Any) -> List[str]:
+        """Paths a file-changing tool would touch outside the workspace (the directory Collider runs in)."""
+        keys = self._WRITE_TOOLS.get(fn_name)
+        if not keys:
+            return []
+        try:
+            a = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+        except Exception:
+            return []
+        if not isinstance(a, dict):
+            return []
+        root = os.path.realpath(self.cwd)
+        out = []
+        for k in keys:
+            v = a.get(k)
+            if not isinstance(v, str) or not v:
+                continue
+            p = os.path.expanduser(v)
+            p = os.path.realpath(p if os.path.isabs(p) else os.path.join(self.cwd, p))
+            if p != root and not p.startswith(root + os.sep):
+                out.append(p)
+        return out
+
+    def _allowed_outside(self, fn_name: str, paths: List[str]) -> bool:
+        if self.allow_outside or not paths:
+            return True
+        if self.confirm is None:
+            return False
+        ans = self.confirm(f"{fn_name} wants to change {', '.join(paths)}, outside the workspace {self.cwd}. Allow? [y/N/a=always] ")
+        ans = (ans or "").strip().lower()
+        if ans in ("a", "always"):
+            self.allow_outside = True
+            return True
+        return ans in ("y", "yes")
 
     def reset(self) -> None:
         self.messages = [{"role": "system", "content": self.system_prompt}]
@@ -285,6 +326,41 @@ class AgentSession:
             return
         self._repair_history()
         self.messages.append({"role": "assistant", "content": self.INTERRUPTED_NOTE})
+
+    TRIMMED_NOTE = "[earlier tool output removed to fit the context window]"
+
+    def _trim_old_tool_outputs(self, keep_last: int = 2) -> bool:
+        """Replace the oldest tool outputs (all but the last few) with a short note. False when nothing is left to trim."""
+        idx = [i for i, m in enumerate(self.messages) if m.get("role") == "tool" and m.get("content") != self.TRIMMED_NOTE]
+        if len(idx) <= keep_last:
+            return False
+        for i in idx[: max(1, (len(idx) - keep_last + 1) // 2)]:
+            self.messages[i] = dict(self.messages[i], content=self.TRIMMED_NOTE)
+        return True
+
+    def _complete_fitting(self, tools_schema, on_th, on_ct, err):
+        """One model call; if the conversation no longer fits the context window, drop old tool output and retry."""
+        while True:
+            try:
+                return self.client.stream_chat_completion(
+                    messages=self.messages,
+                    tools=tools_schema,
+                    effort=self.effort,
+                    temperature=self.temperature,
+                    max_tokens=self.max_tokens,
+                    on_thinking=on_th,
+                    on_content=on_ct,
+                )
+            except RuntimeError as exc:
+                if "exceeds active context window" not in str(exc) and "context_length" not in str(exc):
+                    raise
+                if not self._trim_old_tool_outputs():
+                    raise RuntimeError(
+                        "The conversation no longer fits in the model's context window. Type /clear to start over, "
+                        "or restart the server with a larger --ctx."
+                    ) from None
+                err.write(_c(DIM, "  [context full: removed older tool output and retried]\n", _use_color(err)))
+                err.flush()
 
     def _repair_history(self) -> None:
         """After an interrupt, give every pending tool call a result so the history stays valid."""
@@ -403,15 +479,7 @@ class AgentSession:
                     return
                 write_content(chunk)
 
-            res = self.client.stream_chat_completion(
-                messages=self.messages,
-                tools=tools_schema,
-                effort=self.effort,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-                on_thinking=on_th,
-                on_content=on_ct,
-            )
+            res = self._complete_fitting(tools_schema, on_th, on_ct, err)
             last_res = res
             tcs = [tc for tc in (res.get("tool_calls") or []) if isinstance(tc, dict)]
             content = res.get("content") or ""
@@ -469,8 +537,14 @@ class AgentSession:
                     t_stream.write(_c(DIM, f"  ⚙ {summary}", t_color))
                     t_stream.flush()
                     t0 = time.perf_counter()
+                    outside = self._outside_paths(fn_name, fn_args)
                     try:
-                        tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
+                        if outside and not self._allowed_outside(fn_name, outside):
+                            tool_out = json.dumps({"error": f"not allowed: {', '.join(outside)} is outside the workspace "
+                                                            f"{self.cwd}. Change files inside it, or ask the user to run "
+                                                            "Collider with --allow-outside-workspace."})
+                        else:
+                            tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
                     except KeyboardInterrupt:
                         t_stream.write(_c(YELLOW, "  [stopped]\n", t_color))
                         t_stream.flush()
@@ -558,6 +632,7 @@ def run_agent_session(
     system_prompt: Optional[str] = None,
     interactive: Optional[bool] = None,
     input_fn=None,
+    allow_outside_workspace: bool = False,
 ) -> int:
     """Run one-shot or interactive REPL session."""
     session = AgentSession(
@@ -568,11 +643,20 @@ def run_agent_session(
         max_tokens=max_tokens,
         show_thinking=show_thinking,
         system_prompt=system_prompt,
+        allow_outside_workspace=allow_outside_workspace,
     )
     color = _use_color(sys.stdout)
     if interactive is None:
         interactive = one_shot_prompt is None and sys.stdin.isatty()
     read_line = input_fn or input
+    if interactive:
+        def _confirm(q: str) -> str:
+            try:
+                return read_line(_c(YELLOW, "  ? ", color) + q)
+            except (EOFError, KeyboardInterrupt):
+                return "n"
+
+        session.confirm = _confirm
 
     if one_shot_prompt is not None:
         try:

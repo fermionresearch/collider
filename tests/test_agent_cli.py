@@ -706,3 +706,91 @@ class TestPaste(unittest.TestCase):
         bodies = srv.chat_bodies()
         self.assertEqual(len(bodies), 1)
         self.assertEqual(bodies[0]["messages"][-1]["content"], "line one\nline two\nline three")
+
+
+class TestLongerTasks(unittest.TestCase):
+    def test_flooding_command_is_stopped(self):
+        with tempfile.TemporaryDirectory() as td:
+            t0 = time.time()
+            res = run_shell_command("yes", td, 30, max_bytes=100_000)
+            self.assertLess(time.time() - t0, 10)
+            self.assertTrue(res["flooded"])
+            self.assertLessEqual(len(res["stdout"]), 100_000)
+            self.assertIn("command was stopped", res["stderr"])
+
+    def test_edit_file_needs_a_unique_match(self):
+        reg = _registry()
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td, "a.py")
+            f.write_text("x = 1\nx = 1\n")
+            out = json.loads(reg.execute("edit_file", {"path": "a.py", "old_text": "x = 1", "new_text": "x = 2"}, td))
+            self.assertIn("appears 2 times", out["error"])
+            self.assertEqual(f.read_text(), "x = 1\nx = 1\n")
+            out = json.loads(reg.execute("edit_file", {"path": "a.py", "old_text": "x = 1", "new_text": "x = 2", "replace_all": True}, td))
+            self.assertEqual(out["replacements"], 2)
+            self.assertEqual(f.read_text(), "x = 2\nx = 2\n")
+
+    def _write_outside(self, **kw):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as other:
+            target = Path(other, "x.txt")
+            replies = [{"tool_calls": [{"name": "write_file", "arguments": json.dumps({"path": str(target), "content": "hi"})}]},
+                       {"content": "done"}]
+            with ScriptedServer(replies) as srv:
+                s = _session(srv, _registry(), cwd=ws, **kw)
+                if "confirm" in kw:
+                    s.confirm = kw["confirm"]
+                s.run_turn("write it", out_stream=io.StringIO(), err_stream=io.StringIO())
+                tool_msg = [m for m in s.messages if m["role"] == "tool"][0]["content"]
+            return target.exists(), tool_msg
+
+    def test_writes_outside_workspace_need_permission(self):
+        written, msg = self._write_outside()
+        self.assertFalse(written)
+        self.assertIn("outside the workspace", msg)
+        written, _ = self._write_outside(allow_outside_workspace=True)
+        self.assertTrue(written)
+
+    def test_interactive_confirm(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as other:
+            target = Path(other, "y.txt")
+            replies = [{"tool_calls": [{"name": "write_file", "arguments": json.dumps({"path": str(target), "content": "hi"})}]},
+                       {"content": "done"}]
+            asked = []
+            with ScriptedServer(replies) as srv:
+                s = _session(srv, _registry(), cwd=ws)
+                s.confirm = lambda q: (asked.append(q), "y")[1]
+                s.run_turn("write it", out_stream=io.StringIO(), err_stream=io.StringIO())
+            self.assertTrue(target.exists())
+            self.assertIn(str(target.resolve()), asked[0])
+
+    def test_inside_workspace_needs_no_permission(self):
+        with tempfile.TemporaryDirectory() as ws:
+            replies = [{"tool_calls": [{"name": "write_file", "arguments": json.dumps({"path": "sub/z.txt", "content": "hi"})}]},
+                       {"content": "done"}]
+            with ScriptedServer(replies) as srv:
+                s = _session(srv, _registry(), cwd=ws)
+                s.run_turn("write it", out_stream=io.StringIO(), err_stream=io.StringIO())
+            self.assertTrue(Path(ws, "sub", "z.txt").exists())
+
+    def test_context_overflow_trims_old_tool_output_and_retries(self):
+        replies = [{"status": 400, "error": "Prompt length 40000 exceeds active context window 32768."}, {"content": "fits now"}]
+        with ScriptedServer(replies) as srv:
+            s = _session(srv, _registry())
+            for i in range(5):
+                s.messages += [{"role": "user", "content": f"q{i}"},
+                               {"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                               {"role": "tool", "tool_call_id": f"c{i}", "name": "read_file", "content": "x" * 1000},
+                               {"role": "assistant", "content": "ok"}]
+            err = io.StringIO()
+            res = s.run_turn("next", out_stream=io.StringIO(), err_stream=err)
+            self.assertEqual(res["content"], "fits now")
+            self.assertIn("context full", err.getvalue())
+            trimmed = [m for m in srv.chat_bodies()[-1]["messages"] if m.get("role") == "tool" and m["content"] == AgentSession.TRIMMED_NOTE]
+            self.assertGreaterEqual(len(trimmed), 1)
+
+    def test_context_overflow_with_nothing_to_trim_explains(self):
+        with ScriptedServer([{"status": 400, "error": "Prompt length 40000 exceeds active context window 32768."}]) as srv:
+            s = _session(srv, None)
+            with self.assertRaises(RuntimeError) as cm:
+                s.run_turn("huge", out_stream=io.StringIO(), err_stream=io.StringIO())
+            self.assertIn("/clear", str(cm.exception))

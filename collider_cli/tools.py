@@ -264,45 +264,76 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-def run_shell_command(command: str, workdir: str, timeout_s: float) -> Dict[str, Any]:
+MAX_CAPTURE_BYTES = 2 * 1024 * 1024  # per stream; a command that prints more is stopped
+
+
+def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: int = MAX_CAPTURE_BYTES) -> Dict[str, Any]:
     """Run a shell command with no stdin, in its own process group.
 
-    On timeout or Ctrl-C (KeyboardInterrupt) the whole process group is stopped; Ctrl-C is then re-raised.
+    Output is read as it arrives and capped at max_bytes per stream: a command that floods its output is stopped
+    instead of filling memory. On timeout or Ctrl-C (KeyboardInterrupt) the whole process group is stopped; Ctrl-C
+    is then re-raised.
     """
+    import threading
+
     bash = ("/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")) if os.name == "posix" else None
-    popen_kw: Dict[str, Any] = dict(
-        cwd=workdir,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    popen_kw: Dict[str, Any] = dict(cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if os.name == "posix":
         popen_kw["start_new_session"] = True
     if bash:
         proc = subprocess.Popen([bash, "-lc", command], **popen_kw)
     else:
         proc = subprocess.Popen(command, shell=True, **popen_kw)
-    timed_out = False
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_process_tree(proc)
+    bufs = {"out": bytearray(), "err": bytearray()}
+    flooded = threading.Event()
+
+    def _pump(stream, key):
         try:
-            out, err = proc.communicate(timeout=2.0)
-        except Exception:
-            out, err = "", ""
+            while True:
+                chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+                if not chunk:
+                    break
+                b = bufs[key]
+                room = max_bytes - len(b)
+                if room > 0:
+                    b.extend(chunk[:room])
+                if len(chunk) > room:
+                    flooded.set()
+                    break
+        except (OSError, ValueError):
+            pass
+
+    th = [threading.Thread(target=_pump, args=(proc.stdout, "out"), daemon=True),
+          threading.Thread(target=_pump, args=(proc.stderr, "err"), daemon=True)]
+    for t in th:
+        t.start()
+    timed_out = False
+    deadline = time.monotonic() + float(timeout_s)
+    try:
+        while proc.poll() is None:
+            if flooded.is_set():
+                _kill_process_tree(proc)
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _kill_process_tree(proc)
+                break
+            time.sleep(0.02)
     except BaseException:
         _kill_process_tree(proc)
         raise
+    for t in th:
+        t.join(timeout=2.0)
+    dec = lambda b: bytes(b).decode("utf-8", errors="replace")
+    out, err = dec(bufs["out"]), dec(bufs["err"])
+    if flooded.is_set():
+        err += f"\n[output passed {max_bytes // (1024 * 1024)} MB; the command was stopped]"
     return {
-        "exit_code": None if timed_out else int(proc.returncode),
-        "stdout": out or "",
-        "stderr": err or "",
+        "exit_code": None if (timed_out or flooded.is_set()) else proc.returncode,
+        "stdout": out,
+        "stderr": err,
         "timed_out": timed_out,
+        "flooded": flooded.is_set(),
     }
 
 
@@ -351,8 +382,12 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         if old_t not in cur:
             return json.dumps({"error": f"old_text not found in {p}"})
         count = cur.count(old_t)
-        p.write_text(cur.replace(old_t, new_t, 1), encoding="utf-8")
-        return json.dumps({"ok": True, "path": str(p), "replacements": 1, "matches_found": count})
+        replace_all = bool(args.get("replace_all"))
+        if count > 1 and not replace_all:
+            return json.dumps({"error": f"old_text appears {count} times in {p}; include more surrounding text so it "
+                                        "matches once, or set replace_all to change every occurrence"})
+        p.write_text(cur.replace(old_t, new_t) if replace_all else cur.replace(old_t, new_t, 1), encoding="utf-8")
+        return json.dumps({"ok": True, "path": str(p), "replacements": count if replace_all else 1})
 
     def _list_dir(args: Dict[str, Any], base_dir: str) -> str:
         p = _resolve_path(str(args.get("path") or "."), base_dir)
@@ -473,13 +508,14 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         ),
         ToolSpec(
             name="edit_file",
-            description="Replace an exact text occurrence in an existing file.",
+            description="Replace an exact text occurrence in an existing file (it must match exactly once unless replace_all is set).",
             parameters={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Target file path."},
                     "old_text": {"type": "string", "description": "Exact substring to find."},
                     "new_text": {"type": "string", "description": "Replacement text."},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default: the text must match once)."},
                 },
                 "required": ["path", "old_text", "new_text"],
             },
