@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fermion-collider"
+version = "1.0.0"
+description = "Open-source local agent CLI for Neutrino-2 and OpenAI-compatible local servers, with extensible Python tools and MCP server support"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Fermion Research" }]
+keywords = [
+    "agent", "cli", "llm", "local-ai", "openai-api", "mcp",
+    "tool-calling", "neutrino-2", "fermion-research",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Zero third-party runtime dependencies: pure Python stdlib for <50ms CLI boot.
+dependencies = []
+
+[project.optional-dependencies]
+runtime = ["fermion-research>=0.3.0"]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://fermionresearch.com"
+Repository = "https://github.com/fermionresearch/collider"
+Models = "https://huggingface.co/FermionResearch/Neutrino-2"
+
+[project.scripts]
+collider = "collider_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["collider_cli*"]
