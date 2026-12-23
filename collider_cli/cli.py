@@ -75,7 +75,7 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
             "KV cache mode when auto-starting `fermion serve`: "
             "auto (context-aware default: Fermion-KV Balanced for 32K/65K, Compact at 131K), "
             "compact (Fermion-KV Compact for ultra-low RAM), "
-            "fp16 (standard uncompressed FP16)"
+            "fp16 (standard uncompressed FP16). Apple silicon; NVIDIA GPUs always use a BF16 cache"
         ),
     )
     p.add_argument(
@@ -86,7 +86,7 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--no-spec",
         action="store_true",
-        help="Disable speculative decoding when auto-starting `fermion serve`",
+        help="Disable speculative decoding when auto-starting `fermion serve` (Apple silicon; NVIDIA GPUs decode without it)",
     )
     p.add_argument(
         "--no-autostart",
