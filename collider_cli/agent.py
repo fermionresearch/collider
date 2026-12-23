@@ -259,6 +259,7 @@ def shell_write_targets(command: str) -> List[str]:
     """Paths a shell command would write to, as written in the command (best effort)."""
     import shlex
 
+    command = command.replace("\r\n", "\n").replace("\n", " ; ")
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -267,6 +268,13 @@ def shell_write_targets(command: str) -> List[str]:
         return []
     targets: List[str] = []
     seg: List[str] = []
+    state = {"cd": ""}  # where a `cd` earlier in the command moved to
+
+    def add(paths) -> None:
+        for p in paths:
+            if state["cd"] and not p.startswith(("/", "~", "$")):
+                p = os.path.join(state["cd"], p)
+            targets.append(p)
 
     def flush(seg: List[str]) -> None:
         if not seg:
@@ -279,15 +287,19 @@ def shell_write_targets(command: str) -> List[str]:
             return
         cmd = os.path.basename(words[0])
         args = words[1:]
+        if cmd in ("cd", "pushd"):
+            dest = next((a for a in args if not a.startswith("-")), "~")
+            state["cd"] = dest if dest.startswith(("/", "~", "$")) else os.path.join(state["cd"], dest)
+            return
         paths = [a for a in args if _looks_like_path(a) or (cmd in _ALL_ARGS_WRITE | _LAST_ARG_WRITE and not a.startswith("-"))]
         if cmd in _ALL_ARGS_WRITE:
-            targets.extend(paths)
+            add(paths)
         elif cmd in _LAST_ARG_WRITE and paths:
-            targets.append(paths[-1])
+            add(paths[-1:])
         elif cmd in ("sed", "perl") and any(a == "-i" or a.startswith(("-i", "--in-place")) for a in args):
-            targets.extend(a for a in paths if _looks_like_path(a))
+            add([a for a in paths if _looks_like_path(a)])
         elif cmd == "dd":
-            targets.extend(a[3:] for a in args if a.startswith("of="))
+            add([a[3:] for a in args if a.startswith("of=")])
 
     i = 0
     while i < len(toks):
@@ -296,7 +308,7 @@ def shell_write_targets(command: str) -> List[str]:
             if i + 1 < len(toks):
                 nxt = toks[i + 1]
                 if not nxt.startswith("&"):
-                    targets.append(nxt)
+                    add([nxt])
                 i += 2
                 continue
         if t in _SEPARATORS or set(t) <= set("|&;()<>"):
@@ -484,13 +496,6 @@ class AgentSession:
         else:
             ratio = 3.0
         return int(chars / ratio) + self._schema_tokens
-
-    def _turn_start(self) -> int:
-        """Index of the current turn's user message."""
-        for i in range(len(self.messages) - 1, -1, -1):
-            if self.messages[i].get("role") == "user":
-                return i
-        return len(self.messages)
 
     def _trim_old_tool_outputs(self, keep_last: int = 2) -> bool:
         """Shorten the oldest tool outputs (all but the last few). False when nothing is left to shorten."""

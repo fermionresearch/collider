@@ -212,6 +212,9 @@ class TestWorkspaceGuard(unittest.TestCase):
             "python3 x.py > out.log 2>&1 &": ["out.log"],
             "dd if=/dev/zero of=../disk.img bs=1M": ["../disk.img"],
             "FOO=1 sudo mv a ../b": ["a", "../b"],
+            "cd .. && rm -rf build": ["../build"],
+            "cd /etc; touch x": ["/etc/x"],
+            "ls\nrm ../y": ["../y"],
         }
         for cmd, want in cases.items():
             self.assertEqual(shell_write_targets(cmd), want, cmd)
