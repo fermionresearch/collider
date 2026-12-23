@@ -723,9 +723,13 @@ class AgentSession:
                 detail = st.get("detail") if isinstance(st, dict) else None
                 err.write(_c(YELLOW, f"  [the server stopped a repeating tool loop{': ' + str(detail) if detail else ''}]\n", _use_color(err)))
                 err.flush()
+            content = res.get("content") or ""
             if wrap_up and tcs:
                 tcs = []  # the turn is over: tool calls after the wrap-up note are not run
-            content = res.get("content") or ""
+                if not content.strip():
+                    res = dict(res, content="")
+                    write_content(_c(YELLOW, "[Collider stopped this turn: the model kept asking for tools after it was "
+                                             "told to answer. Ask again, or rephrase the task.]", color))
             text_calls: List[Dict[str, Any]] = []
 
             if holding and content:

@@ -303,9 +303,12 @@ class TestLoopsAndLimits(unittest.TestCase):
             with ScriptedServer(replies) as srv:
                 s = _session(srv, _registry(), cwd=td, max_steps=3)
                 err = io.StringIO()
-                res = s.run_turn("explore", out_stream=io.StringIO(), err_stream=err)
+                out = io.StringIO()
+                res = s.run_turn("explore", out_stream=out, err_stream=err)
                 bodies = srv.chat_bodies()
+            self.assertIn("Collider stopped this turn", out.getvalue())
             self.assertEqual(len(bodies), 4)
+            self.assertEqual(res["content"], "")
             self.assertIn("limit of 3 tool steps", bodies[-1]["messages"][-1]["content"])
             self.assertIn("reached the limit of 3 tool steps", err.getvalue())
             self.assertEqual(res["tools"], ["list_dir"] * 3)
