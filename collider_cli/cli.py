@@ -168,12 +168,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_tools(args) -> int:
-    reg, bridges = _build_registry(
-        no_tools=False,
-        all_tools=bool(args.all_tools),
-        tool_modules=list(args.tool_module or []),
-        mcp_config=args.mcp_config,
-    )
+    try:
+        reg, bridges = _build_registry(
+            no_tools=False,
+            all_tools=bool(args.all_tools),
+            tool_modules=list(args.tool_module or []),
+            mcp_config=args.mcp_config,
+        )
+    except RuntimeError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
     try:
         if args.json:
             print(json.dumps(reg.openai_schemas() if reg else [], indent=2))

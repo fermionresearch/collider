@@ -6,45 +6,63 @@ Inspect every line, fork freely, register custom Python tools in 10 lines, or at
 
 ---
 
-## Architecture
+## Install
 
-Fermion Research ships two complementary open-interface components:
+Collider ships with the Neutrino-2 runtime. One command installs both:
 
-1. **`pip install fermion-research`** (Core Local Runtime + Browser Studio UI + OpenAI API)
-   - Runs `Neutrino-2` locally on Apple silicon Macs and on Linux with an NVIDIA GPU, with 32K to 131K context.
-   - Commands: `fermion chat neutrino-2`, `fermion serve neutrino-2`, `fermion studio neutrino-2`.
-2. **`fermion-collider`** (This Repo, Apache-2.0 Open-Source Agent CLI)
-   - Pure Python stdlib client + extensible tool registry + MCP stdio bridge.
-   - Connects directly to `http://127.0.0.1:8000/v1` (or automatically spawns `fermion serve neutrino-2` if no server is running).
+```bash
+pip install -U fermion-research
+```
 
----
+That gives you `fermion` (chat, Studio UI and the OpenAI-compatible server) and `collider`. Neutrino-2 runs on Apple silicon Macs and on Linux x86_64 with an NVIDIA GPU.
 
 ## Quickstart
 
 ```bash
-# 1. Install the Neutrino-2 local runtime + OpenAI API
-pip install -U fermion-research
-
-# 2. Install the open-source Collider CLI
-pip install "git+https://github.com/fermionresearch/collider"
-# or, from a clone: git clone https://github.com/fermionresearch/collider && cd collider && pip install -e .
-
-# 3. Start Neutrino-2 (or let `collider` auto-start it on demand)
-fermion serve neutrino-2
-
-# 4. Run interactive agent mode or a one-shot task
+# Interactive agent session (starts `fermion serve neutrino-2` for you if no server is running)
 collider
+
+# One-shot task
 collider "Inspect this directory and run the unit tests"
 
-# 5. Control KV cache mode and context length cleanly
+# Chat without tools
+collider chat
+
+# Check the setup
+collider doctor
+
+# Use a server you already started
+fermion serve neutrino-2
+collider --no-autostart
+
+# Context length and cache mode for the server Collider starts
 collider --kv auto --ctx 32k          # Fermion-KV (Balanced), default
-collider --kv compact --ctx 131k      # Fermion-KV (Compact) for ultra-low RAM 131K
-collider --kv fp16                    # FP16 (Standard) uncompressed KV cache
+collider --kv compact --ctx 131k      # Fermion-KV (Compact), lowest memory at 131K
+collider --kv fp16                    # FP16 (Standard) cache
 ```
+
+In a session, Ctrl-C stops the current answer or tool and returns to the prompt. Ctrl-C twice, Ctrl-D or `/exit` quits.
+
+## Working on Collider itself
+
+This repository is the source of the `collider` that fermion-research installs. To change it, install your checkout in editable mode. It installs as `collider-dev`, so it never replaces the `collider` that comes with fermion-research:
+
+```bash
+git clone https://github.com/fermionresearch/collider
+cd collider
+pip install -e .
+collider-dev --version        # your checkout
+python -m collider_cli        # the same, without the script
+python3 -m unittest discover -s tests
+```
+
+`collider-dev` needs no other packages. It connects to any OpenAI-compatible server with `--base-url`, and auto-starts `fermion serve neutrino-2` when fermion-research is installed.
 
 ---
 
 ## KV Cache Modes (`--kv`)
+
+These apply on Apple silicon. The NVIDIA engine always uses a BF16 cache.
 
 | Flag | Display Name | When to Use |
 |---|---|---|
@@ -101,14 +119,6 @@ Relative paths in `command`, `args` and `cwd` are resolved against the config fi
 Each server can also set `timeout` (seconds per tool call, default 120), `startupTimeout` (seconds to start and list tools, default 30), `prefix` (register tools as `server__tool`) and `disabled`. `COLLIDER_MCP_TIMEOUT` and `COLLIDER_MCP_STARTUP_TIMEOUT` change the defaults for all servers.
 
 If a server fails to start, hangs or answers with malformed JSON-RPC, Collider prints one line naming the server and the reason, skips it and keeps the other servers. A tool call that times out comes back to the model as a tool error. MCP servers run in their own process group, so Ctrl-C in the terminal does not kill them mid-session, and Collider stops every MCP server and its child processes when it exits.
-
----
-
-## Testing
-
-```bash
-python3 -m unittest discover -s tests -v
-```
 
 ---
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fermion-collider"
-version = "1.0.1"
+version = "1.0.2"
 description = "The open-source agent interface for Neutrino-2, also for OpenAI-compatible local servers, with extensible Python tools and MCP server support"
 readme = "README.md"
 license = "Apache-2.0"
@@ -42,8 +42,10 @@ Homepage = "https://fermionresearch.com"
 Repository = "https://github.com/fermionresearch/collider"
 Models = "https://huggingface.co/FermionResearch/Neutrino-2"
 
+# fermion-research installs the `collider` command. A checkout of this repository installs as
+# `collider-dev`, so an editable install never replaces or removes the packaged `collider`.
 [project.scripts]
-collider = "collider_cli.cli:main"
+collider-dev = "collider_cli.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["collider_cli*"]
