@@ -359,7 +359,7 @@ class TestThinkingDisplay(unittest.TestCase):
                 out = io.StringIO()
                 with self.assertRaises(KeyboardInterrupt):
                     s.run_turn("x", interactive=True, out_stream=out, err_stream=out)
-        self.assertEqual([m["role"] for m in s.messages], ["system", "user"])
+        self.assertEqual([m["role"] for m in s.messages], ["system"])
 
 
 class TestCtrlC(unittest.TestCase):
@@ -418,10 +418,50 @@ class TestCtrlC(unittest.TestCase):
             with mock.patch("collider_cli.tools.run_shell_command", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     s.run_turn("run it", out_stream=io.StringIO(), err_stream=io.StringIO())
-        roles = [m["role"] for m in s.messages]
-        self.assertEqual(roles, ["system", "user", "assistant", "tool"])
-        self.assertIn("interrupted", s.messages[-1]["content"])
-        self.assertEqual(s.messages[-1]["tool_call_id"], s.messages[2]["tool_calls"][0]["id"])
+        # nothing finished: the interrupted question is dropped
+        self.assertEqual([m["role"] for m in s.messages], ["system"])
+
+    def test_interrupt_after_a_tool_ran_closes_the_turn(self):
+        with tempfile.TemporaryDirectory() as td:
+            replies = [
+                {"tool_calls": [{"name": "list_dir", "arguments": "{}"}]},
+                {"tool_calls": [{"name": "terminal", "arguments": json.dumps({"command": "sleep 5"})}]},
+                {"content": "fresh answer"},
+            ]
+            with ScriptedServer(replies) as srv:
+                s = _session(srv, _registry(), cwd=td)
+                with mock.patch("collider_cli.tools.run_shell_command", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        s.run_turn("do work", out_stream=io.StringIO(), err_stream=io.StringIO())
+                roles = [m["role"] for m in s.messages]
+                self.assertEqual(roles, ["system", "user", "assistant", "tool", "assistant", "tool", "assistant"])
+                self.assertIn("interrupted", s.messages[5]["content"])
+                self.assertEqual(s.messages[-1]["content"], AgentSession.INTERRUPTED_NOTE)
+                s.run_turn("new question", out_stream=io.StringIO(), err_stream=io.StringIO())
+                last_req = srv.chat_bodies()[-1]["messages"]
+        self.assertEqual(last_req[-1], {"role": "user", "content": "new question"})
+        self.assertEqual(last_req[-2]["content"], AgentSession.INTERRUPTED_NOTE)
+
+    def test_interrupted_question_is_not_resent(self):
+        calls = {"n": 0}
+        real = ColliderClient.stream_chat_completion
+
+        def flaky(self, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                kw["on_thinking"]("half a thought")
+                raise KeyboardInterrupt
+            return real(self, **kw)
+
+        with ScriptedServer([{"content": "answer two"}]) as srv:
+            s = _session(srv, None)
+            with mock.patch.object(ColliderClient, "stream_chat_completion", flaky):
+                with self.assertRaises(KeyboardInterrupt):
+                    s.run_turn("question one", out_stream=io.StringIO(), err_stream=io.StringIO())
+                s.run_turn("question two", out_stream=io.StringIO(), err_stream=io.StringIO())
+            sent = srv.chat_bodies()[0]["messages"]
+        self.assertNotIn("question one", json.dumps(sent))
+        self.assertEqual(sent[-1]["content"], "question two")
 
     @unittest.skipUnless(os.name == "posix", "POSIX process groups")
     def test_ctrl_c_kills_running_shell_command_and_children(self):

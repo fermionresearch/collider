@@ -270,6 +270,22 @@ class AgentSession:
         self.messages = [{"role": "system", "content": self.system_prompt}]
         self.client.reset_cache()
 
+    INTERRUPTED_NOTE = "(Stopped: the user interrupted this turn before it finished.)"
+
+    def _close_interrupted_turn(self, n_before: int) -> None:
+        """After Ctrl-C, leave a history the model will not try to finish.
+
+        If nothing ran yet, the interrupted question is dropped, so the next message is answered on its own.
+        If tools already ran (files may have changed), the turn is kept, every open tool call gets a result,
+        and a short assistant note closes the turn.
+        """
+        turn = self.messages[n_before + 1:]
+        if not any(m.get("role") == "tool" for m in turn):
+            del self.messages[n_before:]
+            return
+        self._repair_history()
+        self.messages.append({"role": "assistant", "content": self.INTERRUPTED_NOTE})
+
     def _repair_history(self) -> None:
         """After an interrupt, give every pending tool call a result so the history stays valid."""
         answered = {m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"}
@@ -301,8 +317,7 @@ class AgentSession:
         try:
             return self._run_turn(interactive=interactive, out_stream=out_stream, err_stream=err_stream)
         except KeyboardInterrupt:
-            # Keep what already happened (tool results, the question) and close any open tool calls.
-            self._repair_history()
+            self._close_interrupted_turn(n_before)
             raise
         except Exception:
             # Failed turn (server error, lost connection): drop it so a retry starts clean.
@@ -427,7 +442,10 @@ class AgentSession:
             if tcs and self.tools_enabled:
                 if started_content and last_char != "\n":
                     out.write("\n")
-                seen_ids = set()
+                # ids must be unique across the whole conversation (some servers reuse "call_0" every step)
+                seen_ids = {
+                    tc0.get("id") for m in self.messages if m.get("role") == "assistant" for tc0 in (m.get("tool_calls") or [])
+                }
                 for i, tc in enumerate(tcs):
                     tid = tc.get("id")
                     if not tid or tid in seen_ids:
