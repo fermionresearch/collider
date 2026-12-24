@@ -756,6 +756,20 @@ class AgentSession:
                     res = dict(res, content="")
                     write_content(_c(YELLOW, "[Collider stopped this turn: the model kept asking for tools after it was "
                                              "told to answer. Ask again, or rephrase the task.]", color))
+            if res.get("finish_reason") == "length" and tcs:
+                # a call the token limit cut off has unfinished arguments: never run it (a guess at the missing part
+                # could act on the wrong thing)
+                def _whole(tc: Dict[str, Any]) -> bool:
+                    try:
+                        json.loads((tc.get("function") or {}).get("arguments") or "")
+                        return True
+                    except (TypeError, ValueError):
+                        return False
+                cut = [tc for tc in tcs if not _whole(tc)]
+                if cut:
+                    tcs = [tc for tc in tcs if _whole(tc)]
+                    names = ", ".join(str((tc.get("function") or {}).get("name", "")) for tc in cut)
+                    write_content(_c(YELLOW, f"[The token limit cut off a tool call ({names}); it was not run.]", color))
             text_calls: List[Dict[str, Any]] = []
 
             if holding and content:
