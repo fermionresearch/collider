@@ -247,11 +247,23 @@ _REDIRECTS = {">", ">>", ">|", "&>", "&>>", "1>", "2>", "1>>", "2>>"}
 _ALL_ARGS_WRITE = {"rm", "rmdir", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "tee", "shred", "unlink", "mv"}
 _LAST_ARG_WRITE = {"cp", "ln", "install", "rsync", "scp"}
 _SEPARATORS = {"|", "||", "&&", ";", "&", "(", ")", "\n", "|&"}
+# Windows (the terminal tool runs cmd.exe): its file-changing commands, `/x` switches and backslash paths
+_WIN_ALL_ARGS_WRITE = {"del", "erase", "rd", "rmdir", "md", "mkdir", "ren", "rename", "move", "attrib", "icacls"}
+_WIN_LAST_ARG_WRITE = {"copy", "xcopy", "mklink"}
+
+
+def _is_switch(tok: str) -> bool:
+    return tok.startswith("-") or (os.name == "nt" and bool(re.match(r"^/[A-Za-z0-9?][A-Za-z0-9:+-]*$", tok)))
+
+
+def _is_abs(p: str) -> bool:
+    return p.startswith(("/", "~", "$")) or (os.name == "nt" and (p.startswith(("\\", "%")) or bool(re.match(r"^[A-Za-z]:", p))))
 
 
 def _looks_like_path(tok: str) -> bool:
-    return bool(tok) and not tok.startswith("-") and (
+    return bool(tok) and not _is_switch(tok) and (
         "/" in tok or tok.startswith(("~", ".")) or tok in (".", "..")
+        or (os.name == "nt" and ("\\" in tok or bool(re.match(r"^[A-Za-z]:", tok))))
     )
 
 
@@ -259,20 +271,24 @@ def shell_write_targets(command: str) -> List[str]:
     """Paths a shell command would write to, as written in the command (best effort)."""
     import shlex
 
+    win = os.name == "nt"
     command = command.replace("\r\n", "\n").replace("\n", " ; ")
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        # cmd.exe keeps backslashes (they are path separators there); quotes are stripped below
+        lex = shlex.shlex(command, posix=not win, punctuation_chars=True)
         lex.whitespace_split = True
         toks = list(lex)
     except ValueError:
         return []
+    if win:
+        toks = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in toks]
     targets: List[str] = []
     seg: List[str] = []
     state = {"cd": ""}  # where a `cd` earlier in the command moved to
 
     def add(paths) -> None:
         for p in paths:
-            if state["cd"] and not p.startswith(("/", "~", "$")):
+            if state["cd"] and not _is_abs(p):
                 p = os.path.join(state["cd"], p)
             targets.append(p)
 
@@ -287,14 +303,24 @@ def shell_write_targets(command: str) -> List[str]:
             return
         cmd = os.path.basename(words[0])
         args = words[1:]
-        if cmd in ("cd", "pushd"):
-            dest = next((a for a in args if not a.startswith("-")), "~")
-            state["cd"] = dest if dest.startswith(("/", "~", "$")) else os.path.join(state["cd"], dest)
+        if win:
+            cmd = cmd.lower()
+            if cmd.endswith(".exe"):
+                cmd = cmd[:-4]
+        if cmd in ("cd", "pushd", "chdir"):
+            dest = next((a for a in args if not _is_switch(a)), "~")
+            state["cd"] = dest if _is_abs(dest) else os.path.join(state["cd"], dest)
             return
-        paths = [a for a in args if _looks_like_path(a) or (cmd in _ALL_ARGS_WRITE | _LAST_ARG_WRITE and not a.startswith("-"))]
-        if cmd in _ALL_ARGS_WRITE:
+        all_w = _ALL_ARGS_WRITE | (_WIN_ALL_ARGS_WRITE if win else set())
+        last_w = _LAST_ARG_WRITE | (_WIN_LAST_ARG_WRITE if win else set())
+        paths = [a for a in args if _looks_like_path(a) or (cmd in all_w | last_w | {"robocopy"} and not _is_switch(a))]
+        if win and cmd == "robocopy":
+            add(paths[1:2])
+        elif win and cmd == "mklink":
+            add(paths[:1])
+        elif cmd in all_w:
             add(paths)
-        elif cmd in _LAST_ARG_WRITE and paths:
+        elif cmd in last_w and paths:
             add(paths[-1:])
         elif cmd in ("sed", "perl") and any(a == "-i" or a.startswith(("-i", "--in-place")) for a in args):
             add([a for a in paths if _looks_like_path(a)])
