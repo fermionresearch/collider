@@ -236,9 +236,11 @@ class TestWorkspaceGuard(unittest.TestCase):
 
     def test_terminal_reads_outside_and_temp_writes_are_fine(self):
         with tempfile.TemporaryDirectory() as td:
+            ws = AgentSession(mock.Mock(), _registry(), cwd="/opt/collider-test-ws")  # a workspace outside the temp dir
+            self.assertEqual(ws._outside_paths("terminal", json.dumps({"command": "cat /etc/hosts > /dev/null"})), [])
+            self.assertEqual(ws._outside_paths("terminal", json.dumps({"command": "seq 9 > /tmp/x.txt"})), [])
+            self.assertEqual(ws._outside_paths("terminal", json.dumps({"command": "seq 9 > /etc/x.txt"})), [os.path.realpath("/etc/x.txt")])
             s = AgentSession(mock.Mock(), _registry(), cwd=td)
-            self.assertEqual(s._outside_paths("terminal", json.dumps({"command": "cat /etc/hosts > /dev/null"})), [])
-            self.assertEqual(s._outside_paths("terminal", json.dumps({"command": "seq 9 > /tmp/x.txt"})), [])
             with _NO_TEMP_EXEMPTION:
                 self.assertEqual(s._outside_paths("terminal", json.dumps({"command": "echo 1 > ../x.txt"})),
                                  [os.path.realpath(os.path.join(td, "..", "x.txt"))])
