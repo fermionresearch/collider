@@ -292,7 +292,9 @@ class TestToolLoop(unittest.TestCase):
     def test_cache_label_on_nvidia(self):
         from collider_cli import client as client_mod
         with mock.patch.object(client_mod.sys, "platform", "linux"):
-            self.assertEqual(client_mod.local_cache_label("auto"), "BF16 cache")
+            self.assertEqual(client_mod.local_cache_label("auto"), "BF16 or Fermion-KV 4-bit cache (whichever fits the GPU)")
+            self.assertEqual(client_mod.local_cache_label("fp16"), "BF16 cache")
+            self.assertEqual(client_mod.local_cache_label("compact"), "Fermion-KV 4-bit cache")
         with mock.patch.object(client_mod.sys, "platform", "darwin"), mock.patch("platform.machine", return_value="arm64"):
             self.assertEqual(client_mod.local_cache_label("auto"), "Fermion-KV (Balanced)")
 

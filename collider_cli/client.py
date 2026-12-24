@@ -18,12 +18,13 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
 DEFAULT_API_KEY = "fermion-local"
 DEFAULT_MODEL = "neutrino-2"
 
-KV_PUBLIC_CHOICES = ("auto", "compact", "fp16")
+KV_PUBLIC_CHOICES = ("auto", "compact", "balanced", "fp16")
 KV_AUTO_COMPACT_MIN_CTX = 98304
 
 _KV_LABELS = {
     "auto": "Fermion-KV (Balanced)",
     "compact": "Fermion-KV (Compact)",
+    "balanced": "Fermion-KV (Balanced)",
     "fp16": "FP16 (Standard)",
 }
 
@@ -78,12 +79,17 @@ def kv_display_label(kv_alias: str, ctx: Optional[str] = None) -> str:
 
 
 def local_cache_label(kv_alias: str, ctx: Optional[str] = None) -> str:
-    """The cache `fermion serve` will really use on this machine: Fermion-KV on Apple silicon, BF16 on NVIDIA."""
+    """The cache `fermion serve` will really use on this machine (Apple silicon: Fermion-KV; NVIDIA: BF16 or 4-bit)."""
     import platform
 
     if sys.platform == "darwin" and platform.machine().lower() == "arm64":
         return kv_display_label(kv_alias, ctx=ctx)
-    return "BF16 cache"
+    key = str(kv_alias or "auto").strip().lower()
+    if key == "fp16":
+        return "BF16 cache"
+    if key in ("compact", "balanced"):
+        return "Fermion-KV 4-bit cache"
+    return "BF16 or Fermion-KV 4-bit cache (whichever fits the GPU)"
 
 
 def normalize_base_url(base_url: str) -> str:

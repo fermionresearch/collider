@@ -151,7 +151,7 @@ class TestColliderOSS(unittest.TestCase):
         # Ensure zero internal codenames appear in any --help output
         for name, subp in parser._subparsers._group_actions[0].choices.items():
             h = subp.format_help()
-            allowed_kv = {"auto", "compact", "fp16"}
+            allowed_kv = {"auto", "compact", "balanced", "fp16"}
             kv_act = [a for a in subp._actions if "--kv" in a.option_strings]
             if kv_act and kv_act[0].choices:
                 self.assertEqual(set(kv_act[0].choices), allowed_kv)
