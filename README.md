@@ -16,6 +16,8 @@ pip install -U fermion-research
 
 That gives you `fermion` (chat, Studio UI and the OpenAI-compatible server) and `collider`. Neutrino-2 runs on Apple silicon Macs and on Linux x86_64 with an NVIDIA GPU.
 
+To upgrade later, run `collider update` (or `fermion update`). It uses the tool you installed with (pip, pipx or `uv tool`); `collider --version` says when a newer release exists.
+
 ## Quickstart
 
 ```bash

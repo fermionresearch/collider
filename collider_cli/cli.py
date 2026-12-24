@@ -32,6 +32,20 @@ from .tools import ToolRegistry, register_builtin_tools
 _KNOWN_SUBCMDS = {"cli", "agent", "chat", "tools", "status", "doctor"}
 
 
+class _VersionAction(argparse.Action):
+    """`--version`: the version, plus one line when PyPI has a newer release (checked at most once a day;
+    FERMION_NO_UPDATE_CHECK=1 or HF_HUB_OFFLINE=1 turn the check off)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"Fermion Collider {__version__}")
+        from .update import newer_note
+
+        note = newer_note()
+        if note:
+            print(note)
+        parser.exit()
+
+
 def _build_registry(
     *,
     no_tools: bool,
@@ -137,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
             "also for OpenAI-compatible servers (http://127.0.0.1:8000/v1), with extensible Python tools and MCP support."
         ),
     )
-    ap.add_argument("--version", action="version", version=f"Fermion Collider {__version__}")
+    ap.add_argument("--version", action=_VersionAction, nargs=0, help="show the version (and whether a newer release exists) and exit")
     sub = ap.add_subparsers(dest="cmd", metavar="{cli,chat,tools,status,doctor}")
 
     p_cli = sub.add_parser("cli", help="Interactive or one-shot local agent session with tools")
@@ -399,6 +413,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception:
             pass
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw == ["update"]:
+        # exactly `collider update`: upgrade this install (a prompt such as `collider "update my notes"` goes to the model)
+        from .update import run_update
+
+        return run_update()
     if not raw:
         raw = ["cli"]
     elif raw[0] in ("-h", "--help", "--version"):
