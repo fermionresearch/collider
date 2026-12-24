@@ -14,7 +14,7 @@ import sys
 from typing import List, Optional
 
 from . import __version__
-from .agent import EFFORT_CHOICES, run_agent_session
+from .agent import APPROVAL_CHOICES, EFFORT_CHOICES, run_agent_session
 from .client import (
     DEFAULT_API_KEY,
     DEFAULT_BASE_URL,
@@ -26,7 +26,9 @@ from .client import (
     kv_display_label,
     local_cache_label,
 )
+from .config import load_config, load_project_instructions
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
+from .sessions import latest_session, load_session
 from .tools import ToolRegistry, register_builtin_tools
 
 _KNOWN_SUBCMDS = {"cli", "agent", "chat", "tools", "status", "doctor"}
@@ -120,7 +122,22 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
     p.set_defaults(show_thinking=True)
     p.add_argument("--system", default=None, help="Custom system prompt")
     p.add_argument("--no-tools", action="store_true", help="Disable the built-in local tools (chat only)")
-    p.add_argument("--all-tools", action="store_true", help="Enable extra tools (web_fetch, delete_file, move_file)")
+    p.add_argument("--all-tools", action="store_true", help="Enable extra tools (glob_files, web_fetch, delete_file, move_file)")
+    p.add_argument("--no-diff", dest="show_diff", action="store_false",
+                   help="Do not print colored unified diffs on file edits (/diff toggles it)")
+    p.set_defaults(show_diff=True)
+    p.add_argument("--raw", dest="raw_output", action="store_true",
+                   help="Disable ANSI Markdown formatting in interactive output")
+    p.add_argument(
+        "--approval",
+        default="workspace",
+        choices=list(APPROVAL_CHOICES),
+        help=(
+            "Approval policy for mutating actions: workspace (default: prompt only for writes outside the workspace), "
+            "edits (auto-approve in-workspace file edits, prompt on risky/mutating shell commands), "
+            "ask (prompt before every file write/edit and shell command)"
+        ),
+    )
     p.add_argument("--allow-outside-workspace", action="store_true",
                    help="Let tools change files outside the current directory without asking")
     p.add_argument(
@@ -135,6 +152,28 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         default=None,
         metavar="JSON_PATH",
         help="Attach stdio MCP servers defined in an mcpServers JSON config file",
+    )
+    p.add_argument(
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        help="Resume the most recent saved session for the current directory",
+    )
+    p.add_argument(
+        "--resume",
+        default=None,
+        metavar="SESSION",
+        help="Resume a saved session by ID, prefix, or name",
+    )
+    p.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore user (~/.config/collider/config.json) and project (.collider.json) config files",
+    )
+    p.add_argument(
+        "--no-project-instructions",
+        action="store_true",
+        help="Do not auto-load COLLIDER.md, AGENTS.md, or CLAUDE.md into the system prompt",
     )
 
 
@@ -348,6 +387,98 @@ def _cmd_doctor(args) -> int:
     return 0 if all_ok else 1
 
 
+def _explicit_cli_dests(parser: argparse.ArgumentParser, raw: List[str], cmd: str) -> set[str]:
+    """Return destination names for CLI flags explicitly passed in `raw`."""
+    sub = None
+    for act in parser._actions:
+        if isinstance(act, argparse._SubParsersAction):
+            sub = act.choices.get(cmd)
+            break
+    if sub is None:
+        return set()
+    opt_to_dest: dict[str, str] = {}
+    for act in sub._actions:
+        for opt in act.option_strings:
+            opt_to_dest[opt] = act.dest
+    explicit: set[str] = set()
+    for tok in raw:
+        if tok == "--":
+            break
+        if not tok.startswith("-"):
+            continue
+        opt = tok.split("=", 1)[0]
+        if opt in opt_to_dest:
+            explicit.add(opt_to_dest[opt])
+    return explicit
+
+
+def _apply_config(
+    parser: argparse.ArgumentParser,
+    raw: List[str],
+    args: argparse.Namespace,
+    cwd: Optional[str] = None,
+) -> None:
+    """Apply user/project config values with precedence: CLI > env > project config > user config > defaults."""
+    if getattr(args, "no_config", False):
+        return
+    cfg = load_config(cwd or os.getcwd())
+    if not cfg:
+        return
+    explicit = _explicit_cli_dests(parser, raw, str(args.cmd or ""))
+
+    def can_set(dest: str, env_vars: tuple[str, ...] = ()) -> bool:
+        if dest in explicit:
+            return False
+        if any(os.environ.get(v) for v in env_vars):
+            return False
+        return True
+
+    if "base_url" in cfg and isinstance(cfg["base_url"], str) and can_set("base_url", ("COLLIDER_BASE_URL", "OPENAI_BASE_URL")):
+        args.base_url = cfg["base_url"]
+    if "api_key" in cfg and isinstance(cfg["api_key"], str) and can_set("api_key", ("COLLIDER_API_KEY", "OPENAI_API_KEY")):
+        args.api_key = cfg["api_key"]
+    if "model" in cfg and isinstance(cfg["model"], str) and can_set("model", ("COLLIDER_MODEL",)):
+        args.model = cfg["model"]
+    if "kv" in cfg and cfg["kv"] in KV_PUBLIC_CHOICES and can_set("kv"):
+        args.kv = cfg["kv"]
+    if "ctx" in cfg and cfg["ctx"] is not None and can_set("ctx"):
+        args.ctx = str(cfg["ctx"])
+    if "no_spec" in cfg and isinstance(cfg["no_spec"], bool) and can_set("no_spec"):
+        args.no_spec = cfg["no_spec"]
+    if "no_autostart" in cfg and isinstance(cfg["no_autostart"], bool) and can_set("no_autostart"):
+        args.no_autostart = cfg["no_autostart"]
+    if "effort" in cfg and cfg["effort"] in EFFORT_CHOICES and can_set("effort"):
+        args.effort = cfg["effort"]
+    if "temp" in cfg and isinstance(cfg["temp"], (int, float)) and can_set("temp"):
+        args.temp = float(cfg["temp"])
+    if "max_tokens" in cfg and isinstance(cfg["max_tokens"], int) and cfg["max_tokens"] > 0 and can_set("max_tokens"):
+        args.max_tokens = cfg["max_tokens"]
+    if "max_steps" in cfg and isinstance(cfg["max_steps"], int) and cfg["max_steps"] > 0 and can_set("max_steps"):
+        args.max_steps = cfg["max_steps"]
+    if "show_thinking" in cfg and isinstance(cfg["show_thinking"], bool) and can_set("show_thinking"):
+        args.show_thinking = cfg["show_thinking"]
+    if "show_diff" in cfg and isinstance(cfg["show_diff"], bool) and can_set("show_diff"):
+        args.show_diff = cfg["show_diff"]
+    if "raw_output" in cfg and isinstance(cfg["raw_output"], bool) and can_set("raw_output"):
+        args.raw_output = cfg["raw_output"]
+    if "all_tools" in cfg and isinstance(cfg["all_tools"], bool) and can_set("all_tools"):
+        args.all_tools = cfg["all_tools"]
+    if "approval" in cfg and cfg["approval"] in APPROVAL_CHOICES and can_set("approval"):
+        args.approval = cfg["approval"]
+    if "allow_outside_workspace" in cfg and isinstance(cfg["allow_outside_workspace"], bool) and can_set("allow_outside_workspace"):
+        args.allow_outside_workspace = cfg["allow_outside_workspace"]
+    if "mcp_config" in cfg and isinstance(cfg["mcp_config"], str) and can_set("mcp_config"):
+        args.mcp_config = cfg["mcp_config"]
+    if "project_instructions" in cfg and isinstance(cfg["project_instructions"], bool) and can_set("no_project_instructions"):
+        args.no_project_instructions = not cfg["project_instructions"]
+    if "tool_modules" in cfg and isinstance(cfg["tool_modules"], list):
+        merged_mods = list(cfg["tool_modules"])
+        for m in list(getattr(args, "tool_module", None) or []):
+            if m not in merged_mods:
+                merged_mods.append(m)
+        args.tool_module = merged_mods
+
+
 def _cmd_run(args) -> int:
     client = ColliderClient(base_url=args.base_url, api_key=args.api_key, model=args.model)
     prompt_text = " ".join(args.prompt).strip() if getattr(args, "prompt", None) else None
@@ -364,6 +495,19 @@ def _cmd_run(args) -> int:
             except (ValueError, OSError):
                 pass
     try:
+        resumed = None
+        if getattr(args, "resume", None):
+            resumed = load_session(args.resume, cwd=os.getcwd())
+        elif getattr(args, "continue_session", False):
+            resumed = latest_session(cwd=os.getcwd())
+            if resumed is None:
+                raise RuntimeError(f"No saved session found for {os.getcwd()}.")
+
+        proj_text = None
+        proj_sources: List[str] = []
+        if args.system is None and not getattr(args, "no_project_instructions", False):
+            proj_text, proj_sources = load_project_instructions(os.getcwd())
+
         reg, bridges = _build_registry(
             no_tools=bool(args.no_tools),
             all_tools=bool(args.all_tools),
@@ -389,7 +533,14 @@ def _cmd_run(args) -> int:
             max_tokens=int(args.max_tokens),
             show_thinking=bool(args.show_thinking),
             system_prompt=args.system,
+            project_instructions=proj_text or None,
+            instruction_sources=proj_sources or None,
+            resumed_session=resumed,
+            autosave=(prompt_text is None),
             allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
+            approval=str(getattr(args, "approval", "workspace") or "workspace"),
+            show_diff=bool(getattr(args, "show_diff", True)),
+            raw_output=bool(getattr(args, "raw_output", False)),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
         )
     except RuntimeError as exc:
@@ -401,6 +552,7 @@ def _cmd_run(args) -> int:
     finally:
         for b in bridges:
             b.close()
+        client.close()
         if managed is not None and managed.process is not None:
             managed.stop()
 
@@ -436,6 +588,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "doctor":
             return _cmd_doctor(args)
         if args.cmd in ("cli", "agent", "chat"):
+            _apply_config(parser, raw, args)
             return _cmd_run(args)
     except KeyboardInterrupt:
         print(file=sys.stderr)

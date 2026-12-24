@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
@@ -117,6 +118,8 @@ def _make_conn(scheme: str, host: str, port: int, timeout: float) -> http.client
 class ColliderClient:
     """Minimal, inspectable OpenAI-compatible HTTP + SSE client."""
 
+    _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
+
     def __init__(
         self,
         *,
@@ -124,12 +127,103 @@ class ColliderClient:
         api_key: str = DEFAULT_API_KEY,
         model: str = DEFAULT_MODEL,
         timeout: float = 300.0,
+        max_retries: int = 2,
+        retry_backoff_s: float = 0.4,
     ):
         self.base_url = normalize_base_url(base_url)
         self.api_key = api_key or DEFAULT_API_KEY
         self.model = model or DEFAULT_MODEL
         self.timeout = float(timeout)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self._scheme, self._host, self._port, self._prefix = _split_url(self.base_url)
+        self._conn_lock = threading.Lock()
+        self._keepalive_conn: Optional[http.client.HTTPConnection] = None
+
+    def close(self) -> None:
+        """Close any cached HTTP keep-alive connection."""
+        with self._conn_lock:
+            conn = self._keepalive_conn
+            self._keepalive_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _borrow_conn(self, timeout: float) -> http.client.HTTPConnection:
+        with self._conn_lock:
+            conn = self._keepalive_conn
+            self._keepalive_conn = None
+        if conn is not None:
+            conn.timeout = timeout
+            if getattr(conn, "sock", None) is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
+            return conn
+        return _make_conn(self._scheme, self._host, self._port, timeout)
+
+    def _return_conn(self, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> None:
+        if getattr(resp, "will_close", True):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self._conn_lock:
+            if self._keepalive_conn is None:
+                self._keepalive_conn = conn
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _json_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[bytes] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: float = 3.0,
+    ) -> Optional[dict]:
+        """Execute a JSON HTTP request reusing keep-alive connections with transparent stale-socket reconnect."""
+        headers = self._headers(extra_headers)
+        for attempt in range(2):
+            conn = self._borrow_conn(timeout)
+            reused = getattr(conn, "sock", None) is not None
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                self._return_conn(conn, resp)
+                if resp.status == 200:
+                    return json.loads(raw)
+                return None
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                return None
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return None
+        return None
 
     @property
     def host(self) -> str:
@@ -157,44 +251,17 @@ class ColliderClient:
         return f"/v1{clean}"
 
     def get_json(self, path: str, timeout: float = 3.0) -> Optional[dict]:
-        conn = _make_conn(self._scheme, self._host, self._port, timeout)
-        try:
-            conn.request("GET", path, headers=self._headers())
-            resp = conn.getresponse()
-            body = resp.read().decode("utf-8", errors="replace")
-            if resp.status == 200:
-                return json.loads(body)
-        except Exception:
-            return None
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        return None
+        return self._json_request("GET", path, timeout=timeout)
 
     def post_json(self, path: str, payload: dict, timeout: float = 15.0) -> Optional[dict]:
-        conn = _make_conn(self._scheme, self._host, self._port, timeout)
-        try:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            conn.request(
-                "POST",
-                path,
-                body=raw,
-                headers=self._headers({"Content-Type": "application/json"}),
-            )
-            resp = conn.getresponse()
-            body = resp.read().decode("utf-8", errors="replace")
-            if resp.status == 200:
-                return json.loads(body)
-        except Exception:
-            return None
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        return None
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return self._json_request(
+            "POST",
+            path,
+            body=raw,
+            extra_headers={"Content-Type": "application/json"},
+            timeout=timeout,
+        )
 
     def status(self, timeout: float = 1.5) -> Optional[dict]:
         """Probe `/api/status` or `/health`, falling back to `/v1/models` for generic OpenAI servers."""
@@ -252,10 +319,60 @@ class ColliderClient:
             payload["tools"] = tools
 
         raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        # Long prompts can take minutes to prefill before the first byte arrives.
-        conn = _make_conn(self._scheme, self._host, self._port, max(self.timeout, 3600.0))
-
         t_req = time.perf_counter()
+
+        # Bounded retry with backoff for transient connection / 5xx errors before any token is streamed.
+        last_exc: Optional[RuntimeError] = None
+        for attempt in range(self.max_retries + 1):
+            conn = _make_conn(self._scheme, self._host, self._port, max(self.timeout, 3600.0))
+            try:
+                resp = None
+                try:
+                    conn.request(
+                        "POST",
+                        self._v1_path("/chat/completions"),
+                        body=raw_body,
+                        headers=self._headers(
+                            {"Content-Type": "application/json", "Accept": "text/event-stream"}
+                        ),
+                    )
+                    resp = conn.getresponse()
+                except (ConnectionError, OSError, http.client.HTTPException) as exc:
+                    last_exc = RuntimeError(f"Lost connection to the server at {self.base_url} ({exc})")
+                    if attempt < self.max_retries:
+                        time.sleep(self.retry_backoff_s * (2 ** attempt))
+                        continue
+                    raise last_exc from None
+
+                if resp.status != 200:
+                    err_body = resp.read().decode("utf-8", errors="replace")
+                    last_exc = RuntimeError(f"Server error HTTP {resp.status}: {_error_message(err_body)}")
+                    if resp.status in self._RETRYABLE_HTTP_STATUS and attempt < self.max_retries:
+                        time.sleep(self.retry_backoff_s * (2 ** attempt))
+                        continue
+                    raise last_exc
+
+                return self._consume_chat_response(
+                    resp,
+                    t_req=t_req,
+                    on_thinking=on_thinking,
+                    on_content=on_content,
+                )
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        raise last_exc or RuntimeError(f"Request to {self.base_url} failed")
+
+    def _consume_chat_response(
+        self,
+        resp: http.client.HTTPResponse,
+        *,
+        t_req: float,
+        on_thinking: Optional[Callable[[str], None]] = None,
+        on_content: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
         first_tok_t: Optional[float] = None
         thinking_parts: List[str] = []
         content_parts: List[str] = []
@@ -266,133 +383,111 @@ class ColliderClient:
         usage: Dict[str, Any] = {}
         stuck: Any = None
 
-        try:
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        if "application/json" in ctype and "text/event-stream" not in ctype:
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choice = (obj.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            rc = msg.get("reasoning_content") or ""
+            ct = msg.get("content") or ""
+            if rc and on_thinking:
+                on_thinking(rc)
+            if ct and on_content:
+                on_content(ct)
+            return {
+                "thinking": rc,
+                "content": ct,
+                "tool_calls": msg.get("tool_calls") or [],
+                "finish_reason": choice.get("finish_reason") or "stop",
+                "stats": obj.get("fermion_stats") or {},
+                "usage": obj.get("usage") or {},
+                "stuck": obj.get("fermion_stuck"),
+                "ttft_s": round(time.perf_counter() - t_req, 3),
+                "total_s": round(time.perf_counter() - t_req, 3),
+            }
+
+        while True:
             try:
-                conn.request(
-                    "POST",
-                    self._v1_path("/chat/completions"),
-                    body=raw_body,
-                    headers=self._headers(
-                        {"Content-Type": "application/json", "Accept": "text/event-stream"}
-                    ),
-                )
-                resp = conn.getresponse()
+                raw_line = resp.readline()
             except (ConnectionError, OSError, http.client.HTTPException) as exc:
                 raise RuntimeError(f"Lost connection to the server at {self.base_url} ({exc})") from None
-            if resp.status != 200:
-                err_body = resp.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"Server error HTTP {resp.status}: {_error_message(err_body)}")
-
-            ctype = (resp.getheader("Content-Type") or "").lower()
-            if "application/json" in ctype and "text/event-stream" not in ctype:
-                obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-                choice = (obj.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                rc = msg.get("reasoning_content") or ""
-                ct = msg.get("content") or ""
-                if rc and on_thinking:
-                    on_thinking(rc)
-                if ct and on_content:
-                    on_content(ct)
-                return {
-                    "thinking": rc,
-                    "content": ct,
-                    "tool_calls": msg.get("tool_calls") or [],
-                    "finish_reason": choice.get("finish_reason") or "stop",
-                    "stats": obj.get("fermion_stats") or {},
-                    "usage": obj.get("usage") or {},
-                    "stuck": obj.get("fermion_stuck"),
-                    "ttft_s": round(time.perf_counter() - t_req, 3),
-                    "total_s": round(time.perf_counter() - t_req, 3),
-                }
-
-            while True:
-                try:
-                    raw_line = resp.readline()
-                except (ConnectionError, OSError, http.client.HTTPException) as exc:
-                    raise RuntimeError(f"Lost connection to the server at {self.base_url} ({exc})") from None
-                if not raw_line:
-                    if not got_finish:
-                        # the stream ended without [DONE] or a finish_reason: the server went away mid-answer
-                        raise RuntimeError(
-                            f"Lost connection to the server at {self.base_url}: it stopped before the answer finished"
-                        )
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    got_finish = True
-                    break
-                try:
-                    obj = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                if obj.get("error"):
-                    raise RuntimeError(f"Server error: {_error_message(obj)}")
-                if obj.get("fermion_stats"):
-                    stats = obj["fermion_stats"]
-                if obj.get("fermion_stuck"):
-                    stuck = obj["fermion_stuck"]
-                if obj.get("usage"):
-                    usage = obj["usage"]
-                choices = obj.get("choices") or []
-                if not choices:
-                    continue
-                ch = choices[0]
-                if ch.get("finish_reason"):
-                    finish_reason = ch["finish_reason"]
-                    got_finish = True
-                delta = ch.get("delta") or {}
-                rc = delta.get("reasoning_content")
-                if rc:
-                    if first_tok_t is None:
-                        first_tok_t = time.perf_counter()
-                    thinking_parts.append(rc)
-                    if on_thinking:
-                        on_thinking(rc)
-                ct = delta.get("content")
-                if ct:
-                    if first_tok_t is None:
-                        first_tok_t = time.perf_counter()
-                    content_parts.append(ct)
-                    if on_content:
-                        on_content(ct)
-                tcs = delta.get("tool_calls")
-                if tcs:
-                    if first_tok_t is None:
-                        first_tok_t = time.perf_counter()
-                    for tc in tcs:
-                        if not isinstance(tc, dict):
-                            continue
-                        try:
-                            idx = int(tc.get("index", len(tool_calls_by_idx)))
-                        except (TypeError, ValueError):
-                            idx = len(tool_calls_by_idx)
-                        entry = tool_calls_by_idx.get(idx)
-                        if entry is None:
-                            entry = {
-                                "id": tc.get("id") or f"call_{idx}",
-                                "type": tc.get("type") or "function",
-                                "function": {"name": "", "arguments": ""},
-                            }
-                            tool_calls_by_idx[idx] = entry
-                        if tc.get("id"):
-                            entry["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            entry["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            a = fn["arguments"]
-                            entry["function"]["arguments"] += a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
-        finally:
+            if not raw_line:
+                if not got_finish:
+                    # the stream ended without [DONE] or a finish_reason: the server went away mid-answer
+                    raise RuntimeError(
+                        f"Lost connection to the server at {self.base_url}: it stopped before the answer finished"
+                    )
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                got_finish = True
+                break
             try:
-                conn.close()
-            except Exception:
-                pass
+                obj = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("error"):
+                raise RuntimeError(f"Server error: {_error_message(obj)}")
+            if obj.get("fermion_stats"):
+                stats = obj["fermion_stats"]
+            if obj.get("fermion_stuck"):
+                stuck = obj["fermion_stuck"]
+            if obj.get("usage"):
+                usage = obj["usage"]
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            ch = choices[0]
+            if ch.get("finish_reason"):
+                finish_reason = ch["finish_reason"]
+                got_finish = True
+            delta = ch.get("delta") or {}
+            rc = delta.get("reasoning_content")
+            if rc:
+                if first_tok_t is None:
+                    first_tok_t = time.perf_counter()
+                thinking_parts.append(rc)
+                if on_thinking:
+                    on_thinking(rc)
+            ct = delta.get("content")
+            if ct:
+                if first_tok_t is None:
+                    first_tok_t = time.perf_counter()
+                content_parts.append(ct)
+                if on_content:
+                    on_content(ct)
+            tcs = delta.get("tool_calls")
+            if tcs:
+                if first_tok_t is None:
+                    first_tok_t = time.perf_counter()
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    try:
+                        idx = int(tc.get("index", len(tool_calls_by_idx)))
+                    except (TypeError, ValueError):
+                        idx = len(tool_calls_by_idx)
+                    entry = tool_calls_by_idx.get(idx)
+                    if entry is None:
+                        entry = {
+                            "id": tc.get("id") or f"call_{idx}",
+                            "type": tc.get("type") or "function",
+                            "function": {"name": "", "arguments": ""},
+                        }
+                        tool_calls_by_idx[idx] = entry
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        a = fn["arguments"]
+                        entry["function"]["arguments"] += a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
 
         t_end = time.perf_counter()
         ordered_tcs = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx.keys())]
@@ -605,12 +700,13 @@ def ensure_local_server(
 
     log_path = _server_log_path()
     ctx_str = f" · {str(ctx).upper()} ctx" if ctx else ""
-    print(
-        f"[collider] Starting `fermion serve {client.model}` "
-        f"({local_cache_label(kv, ctx=ctx)}{ctx_str}) on http://{client.host}:{client.port}/v1 ...",
-        file=sys.stderr,
-        flush=True,
-    )
+    if not quiet:
+        print(
+            f"[collider] Starting `fermion serve {client.model}` "
+            f"({local_cache_label(kv, ctx=ctx)}{ctx_str}) on http://{client.host}:{client.port}/v1 ...",
+            file=sys.stderr,
+            flush=True,
+        )
 
     log_f = open(log_path, "ab")
     try:
@@ -648,7 +744,7 @@ def ensure_local_server(
             if st is not None:
                 managed.status = st
                 return managed
-            if time.time() >= next_note:
+            if not quiet and time.time() >= next_note:
                 print(
                     f"[collider] Still starting ({int(time.time() - t0)}s). The first start downloads the model weights. "
                     f"Log: {log_path}",

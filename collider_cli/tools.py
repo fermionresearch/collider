@@ -62,6 +62,7 @@ class ToolSpec:
     parameters: Dict[str, Any]
     handler: Callable[[Dict[str, Any], str], str]
     source: str = "builtin"
+    read_only: bool = False
 
     def to_openai_schema(self) -> Dict[str, Any]:
         return {
@@ -106,6 +107,24 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: Dict[str, ToolSpec] = {}
+        self._refresh_hooks: List[Callable[[], None]] = []
+
+    def add_refresh_hook(self, fn: Callable[[], None]) -> None:
+        if fn not in self._refresh_hooks:
+            self._refresh_hooks.append(fn)
+
+    def remove_refresh_hook(self, fn: Callable[[], None]) -> None:
+        try:
+            self._refresh_hooks.remove(fn)
+        except ValueError:
+            pass
+
+    def refresh(self) -> None:
+        for fn in list(self._refresh_hooks):
+            try:
+                fn()
+            except Exception:
+                pass
 
     def register(self, spec: ToolSpec) -> ToolSpec:
         self._tools[spec.name] = spec
@@ -133,6 +152,7 @@ class ToolRegistry:
         description: Optional[str] = None,
         parameters: Optional[Dict[str, Any]] = None,
         source: str = "custom",
+        read_only: bool = False,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorator that registers a regular Python function as an agent tool."""
 
@@ -171,6 +191,7 @@ class ToolRegistry:
                     parameters=t_params,
                     handler=_wrapper,
                     source=source,
+                    read_only=read_only,
                 )
             )
             return fn
@@ -507,8 +528,66 @@ def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: i
     }
 
 
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a POSIX glob pattern (supporting `**`, `*`, `?`, `[...]`) to a compiled regex."""
+    pat = pattern.replace("\\", "/")
+    out: List[str] = ["^"]
+    i, n = 0, len(pat)
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                out.append("\\[")
+                i += 1
+            else:
+                stuff = pat[i + 1 : j].replace("\\", "\\\\")
+                if stuff.startswith("!"):
+                    stuff = "^" + stuff[1:]
+                out.append("[" + stuff + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _find_all_spans(haystack: str, needle: str) -> List[tuple[int, int]]:
+    spans: List[tuple[int, int]] = []
+    start = 0
+    step = len(needle)
+    while True:
+        pos = haystack.find(needle, start)
+        if pos == -1:
+            break
+        spans.append((pos, pos + step))
+        start = pos + step
+    return spans
+
+
 def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = False) -> ToolRegistry:
-    """Register the 6 core local tools (plus 3 optional extra tools)."""
+    """Register the 6 core local tools (plus optional extra tools when include_extra=True)."""
 
     def _read_file(args: Dict[str, Any], base_dir: str) -> str:
         p = _resolve_path(str(args.get("path", "")), base_dir)
@@ -586,20 +665,78 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         p = _resolve_path(str(args.get("path", "")), base_dir)
         if not p.exists():
             return json.dumps({"error": f"File not found: {p}"})
-        old_t = str(args.get("old_text", ""))
-        new_t = str(args.get("new_text", ""))
-        if not old_t:
-            return json.dumps({"error": "old_text must not be empty; use write_file to create or overwrite a file"})
-        cur = p.read_text(encoding="utf-8", errors="replace")
-        if old_t not in cur:
-            return json.dumps({"error": f"old_text not found in {p}"})
-        count = cur.count(old_t)
-        replace_all = bool(args.get("replace_all"))
-        if count > 1 and not replace_all:
-            return json.dumps({"error": f"old_text appears {count} times in {p}; include more surrounding text so it "
-                                        "matches once, or set replace_all to change every occurrence"})
-        p.write_text(cur.replace(old_t, new_t) if replace_all else cur.replace(old_t, new_t, 1), encoding="utf-8")
-        return json.dumps({"ok": True, "path": str(p), "replacements": count if replace_all else 1})
+        if p.is_dir():
+            return json.dumps({"error": f"Path is a directory, not a file: {p}"})
+
+        raw_edits = args.get("edits")
+        top_replace_all = bool(args.get("replace_all"))
+        hunks: List[tuple[str, str, bool]] = []
+        if raw_edits is not None:
+            if not isinstance(raw_edits, list) or not raw_edits:
+                return json.dumps({"error": "edits must be a non-empty list of {old_text, new_text} objects"})
+            for idx, item in enumerate(raw_edits, 1):
+                if not isinstance(item, dict):
+                    return json.dumps({"error": f"edit #{idx} must be an object with old_text and new_text"})
+                old_t = str(item.get("old_text", ""))
+                new_t = str(item.get("new_text", ""))
+                if not old_t:
+                    return json.dumps({"error": f"edit #{idx}: old_text must not be empty"})
+                hunks.append((old_t, new_t, bool(item.get("replace_all", top_replace_all))))
+        else:
+            old_t = str(args.get("old_text", ""))
+            new_t = str(args.get("new_text", ""))
+            if not old_t:
+                return json.dumps({"error": "old_text must not be empty; use write_file to create or overwrite a file"})
+            hunks.append((old_t, new_t, top_replace_all))
+
+        raw_bytes = p.read_bytes()
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        cur_raw = raw_bytes[3:].decode("utf-8", errors="replace") if has_bom else raw_bytes.decode("utf-8", errors="replace")
+        has_crlf = "\r\n" in cur_raw
+        caller_uses_crlf = any("\r\n" in o or "\r\n" in n for o, n, _ in hunks)
+        normalize_crlf = has_crlf and not caller_uses_crlf
+        cur = cur_raw.replace("\r\n", "\n") if normalize_crlf else cur_raw
+
+        errors: List[str] = []
+        planned: List[tuple[int, int, str, int]] = []  # (start, end, replacement, edit_idx)
+        for idx, (old_t, new_t, rep_all) in enumerate(hunks, 1):
+            spans = _find_all_spans(cur, old_t)
+            prefix = f"edit #{idx}: " if raw_edits is not None else ""
+            if not spans:
+                errors.append(f"{prefix}old_text not found in {p}")
+                continue
+            if len(spans) > 1 and not rep_all:
+                errors.append(
+                    f"{prefix}old_text appears {len(spans)} times in {p}; include more surrounding text so it "
+                    "matches once, or set replace_all to change every occurrence"
+                )
+                continue
+            for s, e in spans:
+                planned.append((s, e, new_t, idx))
+
+        if not errors and len(planned) > 1:
+            ordered = sorted(planned, key=lambda x: (x[0], x[1]))
+            for prev, nxt in zip(ordered, ordered[1:]):
+                if prev[1] > nxt[0]:
+                    errors.append(
+                        f"edit #{prev[3]} overlaps with edit #{nxt[3]}; combine neighboring changes into one edit"
+                    )
+
+        if errors:
+            return json.dumps({"error": "; ".join(errors)})
+
+        updated = cur
+        for s, e, new_t, _ in sorted(planned, key=lambda x: x[0], reverse=True):
+            updated = updated[:s] + new_t + updated[e:]
+
+        if normalize_crlf:
+            updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
+        out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + updated.encode("utf-8")
+        p.write_bytes(out_bytes)
+        res_payload: Dict[str, Any] = {"ok": True, "path": str(p), "replacements": len(planned)}
+        if raw_edits is not None:
+            res_payload["edits_applied"] = len(hunks)
+        return json.dumps(res_payload)
 
     def _list_dir(args: Dict[str, Any], base_dir: str) -> str:
         p = _resolve_path(str(args.get("path") or "."), base_dir)
@@ -782,6 +919,7 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                 "required": ["path"],
             },
             handler=_read_file,
+            read_only=True,
         ),
         ToolSpec(
             name="write_file",
@@ -798,16 +936,33 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         ),
         ToolSpec(
             name="edit_file",
-            description="Replace an exact text occurrence in an existing file (it must match exactly once unless replace_all is set).",
+            description=(
+                "Replace exact text in an existing file. Pass old_text/new_text for a single edit, "
+                "or edits=[{old_text, new_text}] for an atomic multi-hunk edit (each old_text must match "
+                "once unless replace_all is set)."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Target file path."},
-                    "old_text": {"type": "string", "description": "Exact substring to find."},
-                    "new_text": {"type": "string", "description": "Replacement text."},
+                    "old_text": {"type": "string", "description": "Exact substring to find (single-edit mode)."},
+                    "new_text": {"type": "string", "description": "Replacement text (single-edit mode)."},
                     "replace_all": {"type": "boolean", "description": "Replace every occurrence (default: the text must match once)."},
+                    "edits": {
+                        "type": "array",
+                        "description": "Atomic list of non-overlapping {old_text, new_text} replacements.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": {"type": "string"},
+                                "new_text": {"type": "string"},
+                                "replace_all": {"type": "boolean"},
+                            },
+                            "required": ["old_text", "new_text"],
+                        },
+                    },
                 },
-                "required": ["path", "old_text", "new_text"],
+                "required": ["path"],
             },
             handler=_edit_file,
         ),
@@ -823,6 +978,7 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                 "required": [],
             },
             handler=_list_dir,
+            read_only=True,
         ),
         ToolSpec(
             name="search_files",
@@ -837,6 +993,7 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                 "required": ["pattern"],
             },
             handler=_search_files,
+            read_only=True,
         ),
         ToolSpec(
             name="terminal",
@@ -889,7 +1046,74 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             shutil.move(str(src), str(dst))
             return json.dumps({"ok": True, "src": str(src), "dst": str(dst)})
 
+        def _glob_files(args: Dict[str, Any], base_dir: str) -> str:
+            pattern = str(args.get("pattern", "")).strip()
+            if not pattern:
+                return json.dumps({"error": "pattern is required"})
+            root = _resolve_path(str(args.get("path") or "."), base_dir)
+            if not root.exists():
+                return json.dumps({"error": f"Path not found: {root}"})
+            if not root.is_dir():
+                return json.dumps({"error": f"Not a directory: {root}"})
+            try:
+                max_results = max(1, min(1000, int(args.get("max_results") or 200)))
+            except (TypeError, ValueError):
+                max_results = 200
+            include_hidden = bool(args.get("include_hidden")) or pattern.startswith(".") or "/." in pattern
+            skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".tox", "dist", "build"}
+            has_sep = "/" in pattern or "\\" in pattern
+            rx = _glob_to_regex(pattern) if has_sep else None
+            real_base = os.path.realpath(base_dir)
+            matches: List[str] = []
+            extra_count = 0
+            for dirpath, dirnames, filenames in os.walk(root):  # does not follow symlinked directories
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in skip_dirs and (include_hidden or not d.startswith("."))
+                )
+                rel_dir = os.path.relpath(dirpath, root)
+                for fn in sorted(filenames):
+                    if not include_hidden and fn.startswith("."):
+                        continue
+                    rel_from_root = fn if rel_dir == "." else os.path.join(rel_dir, fn)
+                    rel_posix = rel_from_root.replace(os.sep, "/")
+                    matched = bool(rx.match(rel_posix)) if rx is not None else fnmatch.fnmatch(fn, pattern)
+                    if not matched:
+                        continue
+                    if len(matches) >= max_results:
+                        extra_count += 1
+                        continue
+                    full = Path(dirpath) / fn
+                    try:
+                        shown = os.path.relpath(full, real_base)
+                        if shown.startswith(".."):
+                            shown = str(full)
+                    except ValueError:
+                        shown = str(full)
+                    matches.append(shown)
+            if not matches:
+                return "(no matching files)"
+            if extra_count:
+                matches.append(f"[... {extra_count} more matching files not shown; narrow the pattern or path]")
+            return "\n".join(matches)
+
         for spec in (
+            ToolSpec(
+                name="glob_files",
+                description="Find files matching a glob pattern (e.g. '*.py' or 'src/**/*.ts') under a directory.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Filename or path glob pattern (supports **)."},
+                        "path": {"type": "string", "description": "Root directory to search (default '.')."},
+                        "max_results": {"type": "integer", "description": "Maximum number of matches to return (default 200, max 1000)."},
+                        "include_hidden": {"type": "boolean", "description": "Include dotfiles and hidden directories (default false)."},
+                    },
+                    "required": ["pattern"],
+                },
+                handler=_glob_files,
+                read_only=True,
+            ),
             ToolSpec(
                 name="web_fetch",
                 description="Fetch text content from an HTTP/HTTPS URL.",

@@ -1,17 +1,24 @@
 """Interactive and one-shot local agent loop for Fermion Collider (Apache-2.0)."""
 from __future__ import annotations
 
+import concurrent.futures
+import difflib
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from .client import ColliderClient
-from .tools import ToolRegistry
+from .markdown import MarkdownStreamer
+from .prompt import InteractivePrompt, install_readline_completer, supports_live_prompt
+from .sessions import history_file, list_sessions, load_session, save_session
+from .tools import ToolRegistry, _looks_binary
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -23,6 +30,9 @@ RESET = "\033[0m"
 
 EFFORT_CHOICES = ("none", "low", "medium", "high", "xhigh")
 _EFFORT_ALIASES = {"off": "none", "n": "none", "l": "low", "m": "medium", "h": "high", "x": "xhigh", "max": "xhigh"}
+
+APPROVAL_CHOICES = ("workspace", "edits", "ask")
+MAX_UNDO_SNAPSHOT_BYTES = 16 * 1024 * 1024
 
 # Thinking is shown dimmed under a "thinking…" header, each line behind this bar.
 THINK_BAR = "┊"
@@ -87,11 +97,14 @@ def build_system_prompt(
     custom_prompt: Optional[str] = None,
     *,
     tools_enabled: bool = True,
+    project_instructions: Optional[str] = None,
 ) -> str:
     if custom_prompt is not None:
         base = custom_prompt
     else:
         base = SYSTEM_PROMPT_BASE if tools_enabled else SYSTEM_PROMPT_CHAT
+        if project_instructions and project_instructions.strip():
+            base = f"{base}\n\n{project_instructions.strip()}"
     cur_dir = cwd or os.getcwd()
     # Dynamic working directory placed strictly at the end for maximum server prefix cache reuse
     return f"{base}\nCurrent working directory: {cur_dir}"
@@ -116,6 +129,10 @@ def _summarize_tool_call(name: str, raw_args: Any) -> str:
     if name == "terminal":
         cmd = str(a.get("command", ""))
         return f"terminal({cmd[:70]}{'...' if len(cmd) > 70 else ''})"
+    if name in ("glob_files", "search_files") and "pattern" in a:
+        p = a.get("path")
+        suffix = f", {p}" if p and p != "." else ""
+        return f"{name}({a['pattern']!r}{suffix})"
     if "path" in a:
         return f"{name}({a['path']})"
     if "pattern" in a:
@@ -347,6 +364,154 @@ def shell_write_targets(command: str) -> List[str]:
     return [t for t in targets if t and t != "-"]
 
 
+_MUTATING_GIT_SUBCMDS = {
+    "reset", "clean", "push", "rebase", "merge", "cherry-pick", "revert",
+    "commit", "am", "apply", "rm", "mv", "bisect",
+}
+_RISKY_BINARIES = {
+    "sudo": "elevated command",
+    "su": "elevated command",
+    "doas": "elevated command",
+    "eval": "dynamic shell evaluation",
+    "kill": "process termination",
+    "killall": "process termination",
+    "pkill": "process termination",
+    "systemctl": "system service modification",
+    "curl": "network command",
+    "wget": "network command",
+}
+_INLINE_SCRIPT_FLAGS = {
+    "bash": ("-c",),
+    "sh": ("-c",),
+    "zsh": ("-c",),
+    "dash": ("-c",),
+    "python": ("-c",),
+    "python3": ("-c",),
+    "perl": ("-e", "-E"),
+    "ruby": ("-e",),
+    "node": ("-e", "--eval"),
+}
+_PKG_MUTATE_SUBCMDS = {
+    "pip": {"install", "uninstall"},
+    "pip3": {"install", "uninstall"},
+    "uv": {"pip", "add", "remove", "sync", "tool"},
+    "npm": {"install", "i", "uninstall", "ci", "publish", "update"},
+    "yarn": {"add", "remove", "install", "upgrade"},
+    "pnpm": {"add", "remove", "install", "update"},
+    "cargo": {"install", "uninstall", "add", "remove"},
+    "apt": {"install", "remove", "purge", "upgrade", "dist-upgrade"},
+    "apt-get": {"install", "remove", "purge", "upgrade", "dist-upgrade"},
+}
+
+
+def shell_command_risk(command: str) -> Optional[str]:
+    """Return a short risk reason if a shell command looks mutating, destructive, or opaque, else None."""
+    import shlex
+
+    if shell_write_targets(command):
+        return "modifies or deletes files"
+    if "$(" in command or "`" in command:
+        return "uses command substitution"
+    win = os.name == "nt"
+    norm = command.replace("\r\n", "\n").replace("\n", " ; ")
+    try:
+        lex = shlex.shlex(norm, posix=not win, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return "unparseable shell syntax"
+
+    seg: List[str] = []
+
+    def check_seg(words: List[str]) -> Optional[str]:
+        if not words:
+            return None
+        w = list(words)
+        while w and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0]):
+            w = w[1:]
+        if not w:
+            return None
+        cmd = os.path.basename(w[0]).lower()
+        if cmd.endswith(".exe"):
+            cmd = cmd[:-4]
+        args = w[1:]
+        if cmd in _RISKY_BINARIES:
+            return _RISKY_BINARIES[cmd]
+        if cmd in _INLINE_SCRIPT_FLAGS:
+            flags = _INLINE_SCRIPT_FLAGS[cmd]
+            for a in args:
+                for f in flags:
+                    if a == f or (not f.startswith("--") and a.startswith("-") and not a.startswith("--") and f[1:] in a[1:]):
+                        return f"inline {cmd} execution"
+        if cmd == "git" and args:
+            sub = next((a for a in args if not a.startswith("-")), "")
+            if sub in _MUTATING_GIT_SUBCMDS:
+                return f"mutating git command (`git {sub}`)"
+            if sub == "checkout" and ("--" in args or "-f" in args or "--force" in args):
+                return "mutating git checkout"
+            if sub == "branch" and any(a in ("-D", "-d", "-m", "-M", "--delete") for a in args):
+                return "mutating git branch"
+            if sub == "stash" and any(a in ("drop", "clear", "pop", "apply") for a in args):
+                return "mutating git stash"
+        if cmd in _PKG_MUTATE_SUBCMDS and args:
+            sub = next((a for a in args if not a.startswith("-")), "")
+            if sub in _PKG_MUTATE_SUBCMDS[cmd]:
+                return f"package manager command (`{cmd} {sub}`)"
+        return None
+
+    for t in toks:
+        if t in _SEPARATORS or set(t) <= set("|&;()<>"):
+            reason = check_seg(seg)
+            if reason:
+                return reason
+            seg = []
+        else:
+            seg.append(t)
+    return check_seg(seg)
+
+
+def format_unified_diff(
+    path_label: str,
+    before: Optional[str],
+    after: Optional[str],
+    *,
+    color: bool = False,
+    max_lines: int = 80,
+) -> str:
+    """Format a concise (optionally ANSI-colored) unified diff between before and after text."""
+    if before == after:
+        return ""
+    before_lines = [] if before is None else before.splitlines(keepends=True)
+    after_lines = [] if after is None else after.splitlines(keepends=True)
+    from_name = "/dev/null" if before is None else f"a/{path_label}"
+    to_name = "/dev/null" if after is None else f"b/{path_label}"
+    raw_lines = [ln.rstrip("\r\n") for ln in difflib.unified_diff(before_lines, after_lines, fromfile=from_name, tofile=to_name, n=2)]
+    if not raw_lines:
+        return ""
+    added = sum(1 for ln in raw_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in raw_lines if ln.startswith("-") and not ln.startswith("---"))
+    omitted = 0
+    if len(raw_lines) > max_lines:
+        omitted = len(raw_lines) - max_lines
+        raw_lines = raw_lines[:max_lines]
+
+    out: List[str] = []
+    for ln in raw_lines:
+        if ln.startswith(("---", "+++")):
+            out.append("    " + _c(BOLD, ln, color))
+        elif ln.startswith("@@"):
+            out.append("    " + _c(CYAN, ln, color))
+        elif ln.startswith("+"):
+            out.append("    " + _c(GREEN, ln, color))
+        elif ln.startswith("-"):
+            out.append("    " + _c(RED, ln, color))
+        else:
+            out.append("    " + _c(DIM, ln, color))
+    if omitted:
+        out.append("    " + _c(DIM, f"[... {omitted} more diff lines omitted (+{added} / -{removed} total)]", color))
+    return "\n".join(out) + "\n"
+
+
 def _is_scratch_path(path: str, workspace: Optional[str] = None) -> bool:
     """Writes here never need asking: /dev/null and friends, and the system temp directory (unless the workspace
     itself is in the temp directory, where other folders there may be other projects)."""
@@ -364,6 +529,191 @@ def _is_scratch_path(path: str, workspace: Optional[str] = None) -> bool:
         if under(path, t) and not (ws and under(ws, t)):
             return True
     return False
+
+
+_MENTION_RE = re.compile(
+    r"(?:^|(?<=\s))@(?P<path>[^\s@,;\"'()<>]+?)(?::(?P<start>\d+)(?:-(?P<end>\d+))?)?(?=$|[\s,;)\]])"
+)
+MAX_MENTION_FILE_CHARS = 16000
+MAX_MENTION_TOTAL_CHARS = 48000
+
+
+def expand_file_mentions(text: str, cwd: str) -> Tuple[str, List[str]]:
+    """Expand valid `@path` or `@path:start-end` mentions into tagged file blocks appended to `text`.
+
+    Emails (`user@example.com`), Python decorators (`@property`), and non-existent paths are left untouched.
+    Returns `(expanded_text, attached_labels)`.
+    """
+    if "@" not in text:
+        return text, []
+    root = Path(cwd).expanduser().resolve()
+    blocks: List[str] = []
+    attached: List[str] = []
+    seen: set[Tuple[str, Optional[int], Optional[int]]] = set()
+    total_chars = 0
+
+    for m in _MENTION_RE.finditer(text):
+        raw_path = m.group("path")
+        start_s, end_s = m.group("start"), m.group("end")
+        p = Path(raw_path).expanduser()
+        if not p.is_absolute():
+            p = root / p
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file():
+            continue
+        start_ln = int(start_s) if start_s else None
+        end_ln = int(end_s) if end_s else (start_ln if start_ln is not None else None)
+        key = (str(resolved), start_ln, end_ln)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        try:
+            with resolved.open("rb") as fh:
+                head = fh.read(4096)
+        except OSError:
+            continue
+        if _looks_binary(head):
+            continue
+
+        try:
+            raw_txt = resolved.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        lines = raw_txt.splitlines()
+        if start_ln is not None:
+            s_idx = max(0, start_ln - 1)
+            e_idx = min(len(lines), end_ln if end_ln is not None else start_ln)
+            selected = [f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx)]
+            body = "\n".join(selected)
+            range_attr = f' lines="{start_ln}-{end_ln}"'
+            label_range = f":{start_ln}-{end_ln}" if end_ln != start_ln else f":{start_ln}"
+            n_lines = len(selected)
+        else:
+            body = raw_txt
+            range_attr = ""
+            label_range = ""
+            n_lines = len(lines)
+
+        budget = min(MAX_MENTION_FILE_CHARS, MAX_MENTION_TOTAL_CHARS - total_chars)
+        if budget <= 0:
+            break
+        if len(body) > budget:
+            body = body[:budget] + f"\n[... truncated to {budget} chars ...]"
+        total_chars += len(body)
+        try:
+            disp = os.path.relpath(resolved, root)
+            if disp.startswith(".."):
+                disp = str(resolved)
+        except ValueError:
+            disp = str(resolved)
+        blocks.append(f'<file path="{disp}"{range_attr}>\n{body}\n</file>')
+        attached.append(f"{disp}{label_range} ({n_lines} lines)")
+
+    if not blocks:
+        return text, []
+    return text + "\n\n" + "\n\n".join(blocks), attached
+
+
+class _Spinner:
+    """Lightweight TTY spinner with live elapsed seconds during prefill waits."""
+
+    _FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, stream, *, enabled: bool = True, label: str = "waiting…"):
+        self._stream = stream
+        self._enabled = bool(enabled)
+        self._label = label
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._drawn = False
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if not self._enabled:
+            return
+        self._stop.clear()
+        self._drawn = False
+        t0 = time.perf_counter()
+
+        def _loop() -> None:
+            idx = 0
+            if self._stop.wait(0.15):
+                return
+            while not self._stop.is_set():
+                elapsed = time.perf_counter() - t0
+                frame = self._FRAMES[idx % len(self._FRAMES)]
+                idx += 1
+                with self._lock:
+                    if self._stop.is_set():
+                        break
+                    try:
+                        self._stream.write(f"\r\033[2K{DIM}  {frame} {self._label} {elapsed:.1f}s{RESET}")
+                        self._stream.flush()
+                        self._drawn = True
+                    except Exception:
+                        break
+                self._stop.wait(0.1)
+
+        self._thread = threading.Thread(target=_loop, name="collider-spinner", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if not self._enabled:
+            return
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=0.25)
+        with self._lock:
+            if self._drawn:
+                try:
+                    self._stream.write("\r\033[2K")
+                    self._stream.flush()
+                except Exception:
+                    pass
+                self._drawn = False
+
+
+def read_multiline_input(first: str, next_line_fn) -> str:
+    """Handle explicit multiline input via triple quotes (`\"\"\"`) or trailing backslash (`\\`)."""
+    stripped = first.strip()
+    if stripped.startswith('"""'):
+        rest = first.lstrip()[3:]
+        if rest.rstrip().endswith('"""') and len(rest.rstrip()) >= 3:
+            return rest.rstrip()[:-3].strip()
+        lines = [rest] if rest else []
+        while True:
+            try:
+                nxt = next_line_fn("... ")
+            except EOFError:
+                break
+            if nxt.rstrip().endswith('"""'):
+                before = nxt.rstrip()[:-3]
+                if before:
+                    lines.append(before)
+                break
+            lines.append(nxt)
+        return "\n".join(lines)
+
+    if first.endswith("\\") and not first.endswith("\\\\"):
+        lines = [first[:-1]]
+        while True:
+            try:
+                nxt = next_line_fn("... ")
+            except EOFError:
+                break
+            if nxt.endswith("\\") and not nxt.endswith("\\\\"):
+                lines.append(nxt[:-1])
+                continue
+            lines.append(nxt)
+            break
+        return "\n".join(lines)
+
+    return first
 
 
 def _format_stats_line(res: Dict[str, Any], color: bool) -> str:
@@ -392,31 +742,56 @@ class AgentSession:
         *,
         cwd: Optional[str] = None,
         system_prompt: Optional[str] = None,
+        project_instructions: Optional[str] = None,
         effort: str = "medium",
         temperature: float = 0.4,
         max_tokens: int = 16384,
         max_steps: int = 50,
         show_thinking: bool = True,
         allow_outside_workspace: bool = False,
+        approval: str = "workspace",
+        show_diff: bool = True,
+        raw_output: bool = False,
         confirm=None,
         context_window: Optional[int] = None,
+        session_id: Optional[str] = None,
+        session_name: Optional[str] = None,
+        session_created_at: Optional[str] = None,
+        initial_messages: Optional[List[Dict[str, Any]]] = None,
     ):
         self.client = client
         self.registry = registry
         self.cwd = cwd or os.getcwd()
         self.tools_enabled = bool(registry is not None and registry.names())
-        self.system_prompt = build_system_prompt(self.cwd, system_prompt, tools_enabled=self.tools_enabled)
+        self.system_prompt = build_system_prompt(
+            self.cwd,
+            system_prompt,
+            tools_enabled=self.tools_enabled,
+            project_instructions=project_instructions,
+        )
         self.effort = normalize_effort(effort) or "medium"
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.max_steps = int(max_steps)
         self.show_thinking = bool(show_thinking)
         self.allow_outside = bool(allow_outside_workspace)
+        self.approval = approval if approval in APPROVAL_CHOICES else "workspace"
+        self.show_diff = bool(show_diff)
+        self.raw_output = bool(raw_output)
         self.confirm = confirm  # callable(question) -> "y" | "a" | "n"; None means not interactive
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        if initial_messages:
+            for m in initial_messages:
+                if isinstance(m, dict) and m.get("role") != "system":
+                    self.messages.append(dict(m))
         self.context_window = int(context_window) if context_window else None
         self._last_prompt_tokens = 0
         self._last_prompt_chars = 0
+        self._last_cached_tokens = 0
+        self._undo_stack: List[List[Dict[str, Any]]] = []
+        self.session_id: Optional[str] = session_id
+        self.session_name: Optional[str] = session_name
+        self.session_created_at: Optional[str] = session_created_at
         schemas = registry.openai_schemas() if self.tools_enabled else []
         self._schema_tokens = int(len(json.dumps(schemas)) / 3.0) if schemas else 0
 
@@ -480,9 +855,369 @@ class AgentSession:
             return True
         return ans in ("y", "yes")
 
+    def _approval_reason(self, fn_name: str, raw_args: Any) -> Optional[str]:
+        """Return a prompt reason if the active `--approval` mode requires confirmation for this in-workspace call."""
+        if self.approval == "workspace":
+            return None
+        try:
+            a = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else {})
+        except Exception:
+            a = {}
+        if not isinstance(a, dict):
+            a = {}
+        if fn_name == "terminal":
+            cmd = str(a.get("command") or "")
+            if self.approval == "ask":
+                return f"run shell command: {cmd[:120]}"
+            risk = shell_command_risk(cmd)
+            if risk:
+                return f"run shell command ({risk}): {cmd[:120]}"
+            return None
+        if fn_name == "delete_file" and self.approval in ("edits", "ask"):
+            target = a.get("path") or "file"
+            return f"delete_file on {target}"
+        if self.approval == "ask" and fn_name in self._WRITE_TOOLS:
+            keys = self._WRITE_TOOLS[fn_name]
+            targets = [str(a[k]) for k in keys if isinstance(a.get(k), str) and a.get(k)]
+            return f"{fn_name} on {', '.join(targets) or 'file'}"
+        return None
+
+    def _confirm_approval(self, reason: str) -> bool:
+        if self.confirm is None:
+            return False
+        ans = self.confirm(f"Approval ({self.approval}): {reason}. Allow? [y/N/a=always] ")
+        if ans is None:
+            raise KeyboardInterrupt
+        ans = (ans or "").strip().lower()
+        if ans in ("a", "always"):
+            self.approval = "workspace"
+            return True
+        return ans in ("y", "yes")
+
+    def _resolve_tool_path(self, raw: str) -> Path:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = Path(self.cwd) / p
+        return p.resolve()
+
+    def _display_path(self, p: Path) -> str:
+        try:
+            rel = os.path.relpath(p, os.path.realpath(self.cwd))
+            return str(p) if rel.startswith("..") else rel
+        except ValueError:
+            return str(p)
+
+    def _snapshot_before_write(self, fn_name: str, raw_args: Any) -> Optional[Dict[str, Any]]:
+        if fn_name not in self._WRITE_TOOLS:
+            return None
+        try:
+            a = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else {})
+        except Exception:
+            return None
+        if not isinstance(a, dict):
+            return None
+        if fn_name in ("write_file", "edit_file", "delete_file"):
+            raw = a.get("path")
+            if not isinstance(raw, str) or not raw:
+                return None
+            p = self._resolve_tool_path(raw)
+            existed = p.is_file()
+            before_bytes: Optional[bytes] = None
+            if existed:
+                try:
+                    if p.stat().st_size <= MAX_UNDO_SNAPSHOT_BYTES:
+                        before_bytes = p.read_bytes()
+                    else:
+                        return None
+                except OSError:
+                    return None
+            return {"tool": fn_name, "path": p, "existed": existed, "before_bytes": before_bytes}
+        if fn_name == "move_file":
+            src_raw, dst_raw = a.get("src"), a.get("dst")
+            if not isinstance(src_raw, str) or not isinstance(dst_raw, str) or not src_raw or not dst_raw:
+                return None
+            src_p, dst_p = self._resolve_tool_path(src_raw), self._resolve_tool_path(dst_raw)
+            dst_existed = dst_p.is_file()
+            dst_bytes: Optional[bytes] = None
+            if dst_existed:
+                try:
+                    if dst_p.stat().st_size <= MAX_UNDO_SNAPSHOT_BYTES:
+                        dst_bytes = dst_p.read_bytes()
+                except OSError:
+                    pass
+            return {"tool": "move_file", "src": src_p, "dst": dst_p, "dst_existed": dst_existed, "dst_bytes": dst_bytes}
+        return None
+
+    def _record_and_format_diff(
+        self,
+        snap: Optional[Dict[str, Any]],
+        turn_changes: List[Dict[str, Any]],
+        *,
+        color: bool,
+    ) -> str:
+        if not snap:
+            return ""
+        tool = snap["tool"]
+        if tool == "move_file":
+            turn_changes.append(snap)
+            return ""
+        p: Path = snap["path"]
+        existed = bool(snap["existed"])
+        before_bytes: Optional[bytes] = snap["before_bytes"]
+        after_bytes: Optional[bytes] = None
+        if p.is_file():
+            try:
+                if p.stat().st_size <= MAX_UNDO_SNAPSHOT_BYTES:
+                    after_bytes = p.read_bytes()
+            except OSError:
+                after_bytes = None
+        if existed == p.is_file() and before_bytes == after_bytes:
+            return ""
+        turn_changes.append(snap)
+        if not self.show_diff or tool not in ("write_file", "edit_file"):
+            return ""
+        before_txt = None if before_bytes is None else before_bytes.decode("utf-8", errors="replace")
+        after_txt = None if after_bytes is None else after_bytes.decode("utf-8", errors="replace")
+        return format_unified_diff(self._display_path(p), before_txt, after_txt, color=color)
+
+    def undo_last(self) -> List[str]:
+        """Revert the file modifications recorded in the most recent turn. Returns human-readable descriptions."""
+        if not self._undo_stack:
+            return []
+        changes = self._undo_stack.pop()
+        restored: List[str] = []
+        for ch in reversed(changes):
+            tool = ch["tool"]
+            if tool == "move_file":
+                src_p: Path = ch["src"]
+                dst_p: Path = ch["dst"]
+                if dst_p.exists():
+                    src_p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst_p), str(src_p))
+                if ch.get("dst_existed") and ch.get("dst_bytes") is not None:
+                    dst_p.parent.mkdir(parents=True, exist_ok=True)
+                    dst_p.write_bytes(ch["dst_bytes"])
+                restored.append(f"moved back {self._display_path(dst_p)} -> {self._display_path(src_p)}")
+                continue
+            p: Path = ch["path"]
+            if ch["existed"]:
+                if ch["before_bytes"] is not None:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(ch["before_bytes"])
+                    restored.append(f"restored {self._display_path(p)}")
+            else:
+                if p.is_file():
+                    p.unlink()
+                    restored.append(f"removed created file {self._display_path(p)}")
+        if restored and len(self.messages) > 1:
+            self.messages.append({
+                "role": "user",
+                "content": f"[Collider: the user ran /undo and reverted the previous turn's file changes: {'; '.join(restored)}.]",
+            })
+            self.messages.append({
+                "role": "assistant",
+                "content": "Understood — those file changes were reverted.",
+            })
+        return restored
+
+    def _is_parallel_safe(self, fn_name: str, raw_args: Any) -> bool:
+        if self.registry is None:
+            return False
+        spec = self.registry.get(fn_name)
+        if spec is None or not spec.read_only:
+            return False
+        if self._outside_paths(fn_name, raw_args):
+            return False
+        if self._approval_reason(fn_name, raw_args) is not None:
+            return False
+        return True
+
     def reset(self) -> None:
         self.messages = [{"role": "system", "content": self.system_prompt}]
+        self._undo_stack.clear()
+        self._last_prompt_tokens = 0
+        self._last_prompt_chars = 0
+        self._last_cached_tokens = 0
+        self.session_id = None
+        self.session_name = None
+        self.session_created_at = None
         self.client.reset_cache()
+
+    def save(self, name: Optional[str] = None) -> Dict[str, Any]:
+        """Persist current session history to disk and update session metadata."""
+        use_name = name.strip() if isinstance(name, str) and name.strip() else self.session_name
+        rec = save_session(
+            self.messages,
+            cwd=self.cwd,
+            model=self.client.model,
+            effort=self.effort,
+            name=use_name,
+            session_id=self.session_id,
+            created_at=self.session_created_at,
+        )
+        self.session_id = str(rec["id"])
+        self.session_name = rec.get("name")
+        self.session_created_at = rec.get("created_at")
+        return rec
+
+    def load_from_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Replace current conversation messages with a previously saved session record."""
+        msgs = [{"role": "system", "content": self.system_prompt}]
+        for m in record.get("messages") or []:
+            if isinstance(m, dict) and m.get("role") != "system":
+                msgs.append(dict(m))
+        self.messages = msgs
+        self._undo_stack.clear()
+        self._last_prompt_tokens = 0
+        self._last_prompt_chars = 0
+        self._last_cached_tokens = 0
+        self.session_id = str(record.get("id") or "") or None
+        self.session_name = record.get("name")
+        self.session_created_at = record.get("created_at")
+        self.client.reset_cache()
+        return record
+
+    def context_stats(self) -> Dict[str, Any]:
+        """Return token estimates, context window utilization, and message breakdown."""
+        est = self._estimate_tokens()
+        ctx = self.context_window
+        pct = round(100.0 * est / ctx, 1) if ctx and ctx > 0 else None
+        cache_pct = (
+            int(round(100.0 * self._last_cached_tokens / self._last_prompt_tokens))
+            if self._last_prompt_tokens > 0
+            else 0
+        )
+        return {
+            "estimated_tokens": est,
+            "last_prompt_tokens": self._last_prompt_tokens,
+            "context_window": ctx,
+            "percent_used": pct,
+            "last_cached_tokens": self._last_cached_tokens,
+            "last_cache_pct": cache_pct,
+            "messages_count": len(self.messages),
+            "user_turns": sum(1 for m in self.messages if m.get("role") == "user"),
+            "tool_messages": sum(1 for m in self.messages if m.get("role") == "tool"),
+        }
+
+    def format_context_status(self, *, color: bool = False) -> str:
+        st = self.context_stats()
+        est = st["estimated_tokens"]
+        ctx = st["context_window"]
+        if ctx:
+            pct = min(100.0, max(0.0, float(st["percent_used"] or 0.0)))
+            filled = int(round(pct / 5.0))
+            bar = "█" * filled + "·" * (20 - filled)
+            bar_color = RED if pct >= 85 else (YELLOW if pct >= 65 else GREEN)
+            head = f"Context usage: ~{est:,} / {ctx:,} tokens ({pct:.1f}%) [{_c(bar_color, bar, color)}]"
+        else:
+            head = f"Context usage: ~{est:,} tokens (context window size unknown)"
+        lines = [
+            head,
+            f"  Messages : {st['messages_count']} ({st['user_turns']} user turns, {st['tool_messages']} tool outputs)",
+        ]
+        if st["last_prompt_tokens"]:
+            lines.append(
+                f"  Last turn: {st['last_prompt_tokens']:,} prompt tokens ({st['last_cache_pct']}% KV cached)"
+            )
+        return "\n".join(lines)
+
+    def compact_with_model(self, focus: Optional[str] = None, *, err_stream=None) -> Dict[str, Any]:
+        """Summarize older conversation turns using the model to reclaim context window space."""
+        non_sys = self.messages[1:]
+        if len(non_sys) <= 2:
+            return {"compacted": False, "reason": "Not enough conversation history to compact yet."}
+
+        before_tokens = self._estimate_tokens()
+        user_indices = [i for i, m in enumerate(self.messages) if m.get("role") == "user"]
+        if len(user_indices) >= 3:
+            split_at = user_indices[-1]
+            older = self.messages[1:split_at]
+            recent = self.messages[split_at:]
+        else:
+            older = self.messages[1:]
+            recent = []
+
+        transcript_parts: List[str] = []
+        for m in older:
+            role = str(m.get("role") or "unknown").upper()
+            content = str(m.get("content") or "").strip()
+            if role == "TOOL" and len(content) > 1200:
+                content = content[:800] + "\n[... truncated ...]\n" + content[-300:]
+            elif len(content) > 4000:
+                content = content[:3000] + "\n[... truncated ...]\n" + content[-800:]
+            if m.get("tool_calls"):
+                calls = ", ".join(
+                    _summarize_tool_call(
+                        str((tc.get("function") or {}).get("name", "")),
+                        (tc.get("function") or {}).get("arguments", "{}"),
+                    )
+                    for tc in m["tool_calls"]
+                )
+                line = f"{role} [tools: {calls}]" + (f"\n{content}" if content else "")
+            else:
+                line = f"{role}: {content}"
+            transcript_parts.append(line)
+
+        transcript = "\n\n".join(transcript_parts)
+        if len(transcript) > 28000:
+            transcript = transcript[:14000] + "\n\n[... middle omitted ...]\n\n" + transcript[-12000:]
+
+        focus_note = f"\nPay special attention to: {focus.strip()}" if focus and focus.strip() else ""
+        prompt = (
+            "Summarize the conversation transcript below so an AI coding assistant can seamlessly continue the work.\n"
+            "Be concise and concrete. Include:\n"
+            "1. User goals and constraints\n"
+            "2. Key facts discovered and decisions made\n"
+            "3. Exact file paths read, created, or modified\n"
+            "4. Open tasks, errors, or next steps"
+            f"{focus_note}\n\n"
+            f"--- TRANSCRIPT ---\n{transcript}\n--- END ---"
+        )
+        try:
+            res = self.client.stream_chat_completion(
+                messages=[
+                    {"role": "system", "content": "You summarize technical conversations concisely and accurately."},
+                    {"role": "user", "content": prompt},
+                ],
+                tools=None,
+                effort="low",
+                temperature=0.2,
+                max_tokens=min(2048, self.max_tokens),
+            )
+            summary = (res.get("content") or "").strip()
+            if not summary:
+                raise RuntimeError("model returned an empty summary")
+            self.messages = [
+                self.messages[0],
+                {"role": "user", "content": f"[Compacted conversation summary]\n\n{summary}"},
+                {"role": "assistant", "content": "Understood. I have the summary of our earlier work and am ready to continue."},
+                *recent,
+            ]
+            self._last_prompt_tokens = 0
+            self._last_prompt_chars = 0
+            self._last_cached_tokens = 0
+            self.client.reset_cache()
+            return {
+                "compacted": True,
+                "mode": "llm",
+                "before_tokens": before_tokens,
+                "after_tokens": self._estimate_tokens(),
+                "kept_recent_messages": len(recent),
+                "summary": summary,
+            }
+        except Exception as exc:
+            target = max(1024, int(before_tokens * 0.5))
+            changed = self._compact(target)
+            if err_stream is not None:
+                err_stream.write(_c(YELLOW, f"  [LLM compaction unavailable ({exc}); used heuristic trim]\n", _use_color(err_stream)))
+                err_stream.flush()
+            return {
+                "compacted": changed,
+                "mode": "heuristic",
+                "before_tokens": before_tokens,
+                "after_tokens": self._estimate_tokens(),
+                "fallback_reason": str(exc),
+            }
 
     INTERRUPTED_NOTE = "(Stopped: the user interrupted this turn before it finished.)"
 
@@ -585,10 +1320,12 @@ class AgentSession:
                     on_thinking=on_th,
                     on_content=on_ct,
                 )
-                pt = int((res.get("stats") or {}).get("prompt_tokens") or (res.get("usage") or {}).get("prompt_tokens") or 0)
+                st_info = res.get("stats") or {}
+                pt = int(st_info.get("prompt_tokens") or (res.get("usage") or {}).get("prompt_tokens") or 0)
                 if pt > 0:
                     self._last_prompt_tokens = pt
                     self._last_prompt_chars = self._msg_chars(msgs)
+                    self._last_cached_tokens = int(st_info.get("cached_tokens") or 0)
                 return res
             except RuntimeError as exc:
                 msg = str(exc)
@@ -636,8 +1373,13 @@ class AgentSession:
         out_stream=None,
         err_stream=None,
     ) -> Dict[str, Any]:
+        expanded_text, attached = expand_file_mentions(user_text, self.cwd)
+        if attached and interactive:
+            o = out_stream or sys.stdout
+            o.write(_c(DIM, f"  📎 attached {', '.join(attached)}\n", _use_color(o)))
+            o.flush()
         n_before = len(self.messages)
-        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "user", "content": expanded_text})
         try:
             return self._run_turn(interactive=interactive, out_stream=out_stream, err_stream=err_stream)
         except KeyboardInterrupt:
@@ -662,9 +1404,44 @@ class AgentSession:
         used_tools: List[str] = []
         last_res: Dict[str, Any] = {}
         repeats: Dict[str, int] = {}  # (call, result) -> times seen this turn
+        turn_changes: List[Dict[str, Any]] = []
         wrap_up: Optional[str] = None  # set when the turn must end: the reason, sent to the model with a last call
 
+        try:
+            return self._run_turn_loop(
+                out=out,
+                err=err,
+                color=color,
+                interactive=interactive,
+                tools_schema=tools_schema,
+                used_tools=used_tools,
+                last_res=last_res,
+                repeats=repeats,
+                turn_changes=turn_changes,
+                wrap_up=wrap_up,
+            )
+        finally:
+            if turn_changes:
+                self._undo_stack.append(turn_changes)
+
+    def _run_turn_loop(
+        self,
+        *,
+        out,
+        err,
+        color: bool,
+        interactive: bool,
+        tools_schema,
+        used_tools: List[str],
+        last_res: Dict[str, Any],
+        repeats: Dict[str, int],
+        turn_changes: List[Dict[str, Any]],
+        wrap_up: Optional[str],
+    ) -> Dict[str, Any]:
         for step in range(self.max_steps + 1):
+            if self.tools_enabled and self.registry is not None:
+                self.registry.refresh()
+                tools_schema = self.registry.openai_schemas()
             if step == self.max_steps and wrap_up is None:
                 wrap_up = (f"[Collider: this turn has used its limit of {self.max_steps} tool steps. Do not call any "
                            "more tools. Tell the user what you did, what you found, and what is left to do.]")
@@ -683,10 +1460,22 @@ class AgentSession:
             th_out = out if interactive else err
             th_color = _use_color(th_out)
             th_state = {"at_line_start": True, "t0": 0.0, "chars": 0}
+            md = MarkdownStreamer(
+                lambda s: out.write(s),
+                enabled=bool(interactive and color and not self.raw_output),
+            )
+            spinner = _Spinner(
+                out,
+                enabled=bool(interactive and color),
+                label="thinking…" if self.effort != "none" else "waiting…",
+            )
 
             def on_th(chunk: str):
                 nonlocal in_think
-                if not self.show_thinking or not chunk:
+                if not chunk:
+                    return
+                spinner.stop()
+                if not self.show_thinking:
                     return
                 if not in_think:
                     chunk = chunk.lstrip("\n")
@@ -723,14 +1512,17 @@ class AgentSession:
                 nonlocal started_content, last_char
                 if not chunk:
                     return
+                spinner.stop()
                 end_thinking()
                 started_content = True
-                out.write(chunk)
+                md.feed(chunk)
                 last_char = chunk[-1]
                 out.flush()
 
             def on_ct(chunk: str):
                 nonlocal holding
+                if chunk:
+                    spinner.stop()
                 if holding:
                     held.append(chunk)
                     if _toolish_prefix_state("".join(held)) == "release":
@@ -741,7 +1533,11 @@ class AgentSession:
                 write_content(chunk)
 
             extra = [{"role": "user", "content": wrap_up}] if wrap_up else None
-            res = self._complete_fitting(tools_schema, on_th, on_ct, err, extra=extra)
+            spinner.start()
+            try:
+                res = self._complete_fitting(tools_schema, on_th, on_ct, err, extra=extra)
+            finally:
+                spinner.stop()
             last_res = res
             tcs = [tc for tc in (res.get("tool_calls") or []) if isinstance(tc, dict)]
             if res.get("stuck"):
@@ -779,6 +1575,8 @@ class AgentSession:
                     write_content(_c(YELLOW, note, color))
 
             end_thinking()
+            md.flush()
+            out.flush()
 
             if tcs and self.tools_enabled:
                 if started_content and last_char != "\n":
@@ -799,35 +1597,28 @@ class AgentSession:
                         fn["arguments"] = json.dumps(fn.get("arguments") or {}, ensure_ascii=False)
                 assistant_msg: Dict[str, Any] = {"role": "assistant", "content": content if content else None, "tool_calls": tcs}
                 self.messages.append(assistant_msg)
-                for tc in tcs:
-                    fn = tc.get("function") or {}
-                    fn_name = str(fn.get("name", ""))
-                    fn_args = fn.get("arguments", "{}")
-                    used_tools.append(fn_name)
-                    summary = _summarize_tool_call(fn_name, fn_args)
-                    t_stream = out if interactive else err
-                    t_color = _use_color(t_stream)
-                    t_stream.write(_c(DIM, f"  ⚙ {summary}", t_color))
-                    t_stream.flush()
-                    t0 = time.perf_counter()
-                    outside = self._outside_paths(fn_name, fn_args)
-                    try:
-                        if outside and not self._allowed_outside(fn_name, outside):
-                            tool_out = json.dumps({"error": f"not allowed: {', '.join(outside)} is outside the workspace "
-                                                            f"{self.cwd}. Change files inside it, or ask the user to run "
-                                                            "Collider with --allow-outside-workspace."})
-                        else:
-                            tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
-                    except KeyboardInterrupt:
-                        t_stream.write(_c(YELLOW, "  [stopped]\n", t_color))
-                        t_stream.flush()
-                        raise
-                    ms = (time.perf_counter() - t0) * 1000.0
+                t_stream = out if interactive else err
+                t_color = _use_color(t_stream)
+
+                def _record_tool_result(
+                    tc_obj: Dict[str, Any],
+                    fn_name: str,
+                    fn_args: Any,
+                    tool_out: str,
+                    ms: float,
+                    outside: List[str],
+                    snap: Optional[Dict[str, Any]],
+                ) -> None:
+                    nonlocal wrap_up
                     is_err = tool_out.startswith('{"error"')
                     note = f"  ({len(tool_out)} chars, {ms:.0f}ms{', error' if is_err else ''})\n"
                     t_stream.write(_c(DIM, note, t_color))
                     if outside and is_err and tool_out.startswith('{"error": "not allowed'):
                         t_stream.write(_c(YELLOW, f"    blocked: {', '.join(outside)} is outside the workspace\n", t_color))
+                    if not is_err and snap is not None:
+                        diff_txt = self._record_and_format_diff(snap, turn_changes, color=t_color)
+                        if diff_txt and interactive:
+                            t_stream.write(diff_txt)
                     t_stream.flush()
                     key = _call_key(fn_name, fn_args) + "\x00" + str(hash(tool_out))
                     repeats[key] = repeats.get(key, 0) + 1
@@ -845,11 +1636,90 @@ class AgentSession:
                     self.messages.append(
                         {
                             "role": "tool",
-                            "tool_call_id": tc.get("id"),
+                            "tool_call_id": tc_obj.get("id"),
                             "name": fn_name,
                             "content": tool_out,
                         }
                     )
+
+                idx_tc = 0
+                while idx_tc < len(tcs):
+                    # Batch consecutive read-only tool calls to run in parallel.
+                    batch: List[Tuple[Dict[str, Any], str, Any]] = []
+                    while idx_tc < len(tcs):
+                        tc = tcs[idx_tc]
+                        fn = tc.get("function") or {}
+                        fn_name = str(fn.get("name", ""))
+                        fn_args = fn.get("arguments", "{}")
+                        if self._is_parallel_safe(fn_name, fn_args):
+                            batch.append((tc, fn_name, fn_args))
+                            idx_tc += 1
+                        else:
+                            break
+
+                    if len(batch) >= 2:
+                        for _, fn_name, _ in batch:
+                            used_tools.append(fn_name)
+
+                        def _run_ro(item: Tuple[Dict[str, Any], str, Any]) -> Tuple[str, float]:
+                            _, nm, ag = item
+                            t0 = time.perf_counter()
+                            res_out = self.registry.execute(nm, ag, self.cwd)
+                            return res_out, (time.perf_counter() - t0) * 1000.0
+
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(batch), 8)) as pool:
+                            futs = [pool.submit(_run_ro, item) for item in batch]
+                            try:
+                                results = [f.result() for f in futs]
+                            except KeyboardInterrupt:
+                                for f in futs:
+                                    f.cancel()
+                                t_stream.write(_c(YELLOW, "  [stopped]\n", t_color))
+                                t_stream.flush()
+                                raise
+                        for (tc, fn_name, fn_args), (tool_out, ms) in zip(batch, results):
+                            summary = _summarize_tool_call(fn_name, fn_args)
+                            t_stream.write(_c(DIM, f"  ⚙ {summary}", t_color))
+                            _record_tool_result(tc, fn_name, fn_args, tool_out, ms, [], None)
+                        continue
+
+                    if len(batch) == 1:
+                        single_list = batch
+                    else:
+                        tc = tcs[idx_tc]
+                        fn = tc.get("function") or {}
+                        single_list = [(tc, str(fn.get("name", "")), fn.get("arguments", "{}"))]
+                        idx_tc += 1
+
+                    for tc, fn_name, fn_args in single_list:
+                        used_tools.append(fn_name)
+                        summary = _summarize_tool_call(fn_name, fn_args)
+                        t_stream.write(_c(DIM, f"  ⚙ {summary}", t_color))
+                        t_stream.flush()
+                        t0 = time.perf_counter()
+                        outside = self._outside_paths(fn_name, fn_args)
+                        snap: Optional[Dict[str, Any]] = None
+                        try:
+                            if outside and not self._allowed_outside(fn_name, outside):
+                                tool_out = json.dumps({"error": f"not allowed: {', '.join(outside)} is outside the workspace "
+                                                                f"{self.cwd}. Change files inside it, or ask the user to run "
+                                                                "Collider with --allow-outside-workspace."})
+                            else:
+                                approval_reason = self._approval_reason(fn_name, fn_args)
+                                if approval_reason and not self._confirm_approval(approval_reason):
+                                    tool_out = json.dumps({
+                                        "error": f"not allowed by --approval {self.approval}: {approval_reason}. "
+                                                 "Ask the user to approve or run with --approval workspace."
+                                    })
+                                else:
+                                    snap = self._snapshot_before_write(fn_name, fn_args)
+                                    tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
+                        except KeyboardInterrupt:
+                            t_stream.write(_c(YELLOW, "  [stopped]\n", t_color))
+                            t_stream.flush()
+                            raise
+                        ms = (time.perf_counter() - t0) * 1000.0
+                        _record_tool_result(tc, fn_name, fn_args, tool_out, ms, outside, snap)
                 continue
 
             if tcs and not self.tools_enabled:
@@ -866,6 +1736,7 @@ class AgentSession:
                 else:
                     note = f"[Stopped at the {self.max_tokens}-token limit; raise it with --max-tokens.]"
                 write_content(("\n" if started_content and last_char != "\n" else "") + _c(YELLOW, note, color))
+            md.flush()
             if started_content and last_char != "\n":
                 out.write("\n")
             if interactive or os.environ.get("COLLIDER_SHOW_STATS") == "1":
@@ -884,6 +1755,14 @@ HELP_TEXT = (
     "  /tools              List registered built-in, custom, and MCP tools\n"
     "  /effort <level>     Set reasoning effort (none, low, medium, high, xhigh)\n"
     "  /think [on|off]     Show or hide the model's thinking (shown by default)\n"
+    "  /diff [on|off]      Show or hide colored file edit diffs (shown by default)\n"
+    "  /approval <mode>    Set approval mode (workspace, edits, ask)\n"
+    "  /undo               Revert file changes from the last turn\n"
+    "  /context            Show token usage, context window capacity, and KV cache stats\n"
+    "  /compact [focus]    Summarize older turns with the model to free context space\n"
+    "  /save [name]        Save the current session (optionally with a name)\n"
+    "  /resume <id|name>   Load a previously saved session\n"
+    "  /sessions [all]     List saved sessions (current folder, or all folders)\n"
     "  /status             Query server health and KV cache telemetry\n"
     "  /exit               Quit Collider (also Ctrl-D, or Ctrl-C twice)"
 )
@@ -923,9 +1802,16 @@ def run_agent_session(
     max_tokens: int = 16384,
     show_thinking: bool = True,
     system_prompt: Optional[str] = None,
+    project_instructions: Optional[str] = None,
+    instruction_sources: Optional[List[str]] = None,
+    resumed_session: Optional[Dict[str, Any]] = None,
+    autosave: bool = False,
     interactive: Optional[bool] = None,
     input_fn=None,
     allow_outside_workspace: bool = False,
+    approval: str = "workspace",
+    show_diff: bool = True,
+    raw_output: bool = False,
     max_steps: int = 50,
 ) -> int:
     """Run one-shot or interactive REPL session."""
@@ -942,9 +1828,17 @@ def run_agent_session(
         max_tokens=max_tokens,
         show_thinking=show_thinking,
         system_prompt=system_prompt,
+        project_instructions=project_instructions,
         allow_outside_workspace=allow_outside_workspace,
+        approval=approval,
+        show_diff=show_diff,
+        raw_output=raw_output,
         max_steps=max_steps,
         context_window=ctx,
+        session_id=(str(resumed_session["id"]) if resumed_session and resumed_session.get("id") else None),
+        session_name=(resumed_session.get("name") if resumed_session else None),
+        session_created_at=(resumed_session.get("created_at") if resumed_session else None),
+        initial_messages=(resumed_session.get("messages") if resumed_session else None),
     )
     color = _use_color(sys.stdout)
     if interactive is None:
@@ -952,8 +1846,14 @@ def run_agent_session(
     read_line = input_fn or input
     if interactive:
         def _confirm(q: str) -> Optional[str]:
+            prompt = "\n" + _c(YELLOW, "  ? ", color) + q
             try:
-                return read_line("\n" + _c(YELLOW, "  ? ", color) + q)
+                if input_fn is None:
+                    # Write prompt directly so GNU readline does not miscalculate ANSI/newline widths.
+                    sys.stdout.write(prompt)
+                    sys.stdout.flush()
+                    return input("")
+                return read_line(prompt)
             except EOFError:
                 return "n"
             except KeyboardInterrupt:
@@ -972,12 +1872,30 @@ def run_agent_session(
             print(f"{_c(RED, '✗', _use_color(sys.stderr))} {exc}", file=sys.stderr)
             return 1
 
+    rl_mod = None
+    rl_hist_path = None
+    live_prompt: Optional[InteractivePrompt] = None
     if interactive:
         if input_fn is None:
-            try:
-                import readline  # noqa: F401
-            except Exception:
-                pass
+            if supports_live_prompt():
+                live_prompt = InteractivePrompt(
+                    cwd_fn=lambda: session.cwd,
+                    history_path=history_file(),
+                    color=color,
+                )
+            else:
+                try:
+                    import readline as _rl
+
+                    rl_mod = _rl
+                    rl_mod.set_history_length(2000)
+                    rl_hist_path = history_file()
+                    if rl_hist_path.is_file():
+                        rl_mod.read_history_file(str(rl_hist_path))
+                    install_readline_completer(rl_mod, lambda: session.cwd)
+                except Exception:
+                    rl_mod = None
+                    rl_hist_path = None
         if session.tools_enabled:
             threading.Thread(
                 target=client.warm_prefix,
@@ -996,84 +1914,207 @@ def run_agent_session(
             f"{_c(CYAN, '⚡', color)} {_c(BOLD, 'Fermion Collider', color)} · "
             f"{_c(GREEN, client.model, color)} {_c(DIM, f'({client.base_url})', color)}"
         )
-        print(_c(DIM, f"  {kv_lbl} · {tool_note} · effort={session.effort}", color))
-        print(_c(DIM, f"  Workspace: {session.cwd}  ·  /help /clear /tools /effort /think /status /exit", color))
+        print(_c(DIM, f"  {kv_lbl} · {tool_note} · effort={session.effort} · approval={session.approval}", color))
+        if instruction_sources:
+            print(_c(DIM, f"  Instructions: {', '.join(instruction_sources)}", color))
+        if resumed_session:
+            label = resumed_session.get("name") or resumed_session.get("id") or "saved"
+            turns = sum(1 for m in session.messages if m.get("role") == "user")
+            print(_c(GREEN, f"  Resumed session: {label} ({turns} turns)", color))
+        print(_c(DIM, f"  Workspace: {session.cwd}  ·  type / for commands · @file to attach", color))
         print()
 
     last_ctrl_c = 0.0
-    while True:
-        try:
-            prompt_str = f"\n{_c(BOLD, '❯', color)} " if interactive else ""
-            line = read_line(prompt_str)
-        except EOFError:
-            if interactive:
-                print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
-            return 0
-        except KeyboardInterrupt:
-            if not interactive:
-                return 130
-            now = time.monotonic()
-            if now - last_ctrl_c <= CTRL_C_EXIT_WINDOW_S:
-                print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
-                return 0
-            last_ctrl_c = now
-            print("\n" + _c(DIM, "(Press Ctrl-C again to exit, or Ctrl-D / /exit)", color))
-            continue
-
-        if interactive and input_fn is None:
-            line = read_pasted_lines(line)
-        text = line.strip()
-        if not text:
-            continue
-        if text.startswith("/") and "\n" not in text:
-            parts = text.split()
-            cmd = parts[0].lower()
-            if cmd in ("/exit", "/quit", "/q"):
+    try:
+        while True:
+            try:
+                prompt_str = f"\n{_c(BOLD, '❯', color)} " if interactive else ""
+                if live_prompt is not None:
+                    line = live_prompt.read_line("❯")
+                elif interactive and input_fn is None:
+                    sys.stdout.write(prompt_str)
+                    sys.stdout.flush()
+                    line = input("")
+                else:
+                    line = read_line(prompt_str)
+            except EOFError:
                 if interactive:
-                    print(_c(DIM, "Goodbye from Fermion Collider!", color))
+                    print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
                 return 0
-            if cmd == "/help":
-                print(HELP_TEXT)
+            except KeyboardInterrupt:
+                if not interactive:
+                    return 130
+                now = time.monotonic()
+                if now - last_ctrl_c <= CTRL_C_EXIT_WINDOW_S:
+                    print(f"\n{_c(DIM, 'Goodbye from Fermion Collider!', color)}")
+                    return 0
+                last_ctrl_c = now
+                print("\n" + _c(DIM, "(Press Ctrl-C again to exit, or Ctrl-D / /exit)", color))
                 continue
-            if cmd == "/clear":
-                session.reset()
-                print(_c(GREEN, "✓ Conversation cleared.", color))
-                continue
-            if cmd == "/tools":
-                if not session.tools_enabled:
-                    print("  No tools active (chat mode).")
-                else:
-                    for t in registry.list_tools():
-                        print(f"  - {t.name:20s} [{t.source}] {t.description}")
-                continue
-            if cmd == "/effort":
-                eff = normalize_effort(parts[1]) if len(parts) >= 2 else None
-                if eff:
-                    session.effort = eff
-                    print(_c(GREEN, f"✓ Reasoning effort set to {session.effort}.", color))
-                else:
-                    print(f"Current effort: {session.effort} (usage: /effort none|low|medium|high|xhigh)")
-                continue
-            if cmd == "/think":
-                session.show_thinking = (
-                    parts[1].lower() in ("on", "1", "true", "yes")
-                    if len(parts) >= 2
-                    else not session.show_thinking
-                )
-                print(_c(GREEN, f"✓ Show thinking: {'ON' if session.show_thinking else 'OFF'}", color))
-                continue
-            if cmd == "/status":
-                st = client.status(timeout=2.0)
-                print(json.dumps(st, indent=2) if st else "  Server unavailable.")
-                continue
-            print(_c(YELLOW, f"Unknown command: {cmd} (try /help)", color))
-            continue
 
-        try:
-            session.run_turn(text, interactive=interactive)
-        except KeyboardInterrupt:
-            print("\n" + _c(YELLOW, "[interrupted]", color))
-            if not interactive:
-                return 130
-        except Exception as exc:
-            print(f"\n{_c(RED, '✗', _use_color(sys.stderr))} {exc}", file=sys.stderr)
+            if interactive and input_fn is None and live_prompt is None:
+                line = read_pasted_lines(line)
+            if interactive:
+                def _cont_line(p: str) -> str:
+                    if live_prompt is not None:
+                        return live_prompt.read_line("…")
+                    if input_fn is None:
+                        sys.stdout.write(p)
+                        sys.stdout.flush()
+                        return input("")
+                    return read_line(p)
+
+                line = read_multiline_input(line, _cont_line)
+            text = line.strip()
+            if not text:
+                continue
+            if text.startswith("/") and "\n" not in text:
+                parts = text.split()
+                cmd = parts[0].lower()
+                if cmd in ("/exit", "/quit", "/q"):
+                    if interactive:
+                        print(_c(DIM, "Goodbye from Fermion Collider!", color))
+                    return 0
+                if cmd in ("/", "/help"):
+                    print(HELP_TEXT)
+                    continue
+                if cmd == "/clear":
+                    session.reset()
+                    print(_c(GREEN, "✓ Conversation cleared.", color))
+                    continue
+                if cmd == "/tools":
+                    if not session.tools_enabled:
+                        print("  No tools active (chat mode).")
+                    else:
+                        for t in registry.list_tools():
+                            print(f"  - {t.name:20s} [{t.source}] {t.description}")
+                    continue
+                if cmd == "/effort":
+                    eff = normalize_effort(parts[1]) if len(parts) >= 2 else None
+                    if eff:
+                        session.effort = eff
+                        print(_c(GREEN, f"✓ Reasoning effort set to {session.effort}.", color))
+                    else:
+                        print(f"Current effort: {session.effort} (usage: /effort none|low|medium|high|xhigh)")
+                    continue
+                if cmd == "/think":
+                    session.show_thinking = (
+                        parts[1].lower() in ("on", "1", "true", "yes")
+                        if len(parts) >= 2
+                        else not session.show_thinking
+                    )
+                    print(_c(GREEN, f"✓ Show thinking: {'ON' if session.show_thinking else 'OFF'}", color))
+                    continue
+                if cmd == "/diff":
+                    session.show_diff = (
+                        parts[1].lower() in ("on", "1", "true", "yes")
+                        if len(parts) >= 2
+                        else not session.show_diff
+                    )
+                    print(_c(GREEN, f"✓ Show diffs: {'ON' if session.show_diff else 'OFF'}", color))
+                    continue
+                if cmd == "/approval":
+                    mode = parts[1].lower() if len(parts) >= 2 else ""
+                    if mode in APPROVAL_CHOICES:
+                        session.approval = mode
+                        print(_c(GREEN, f"✓ Approval mode set to {session.approval}.", color))
+                    else:
+                        print(f"Current approval mode: {session.approval} (usage: /approval {'|'.join(APPROVAL_CHOICES)})")
+                    continue
+                if cmd == "/undo":
+                    restored = session.undo_last()
+                    if not restored:
+                        print(_c(YELLOW, "Nothing to undo in this session.", color))
+                    else:
+                        print(_c(GREEN, "✓ Reverted last turn's file changes:", color))
+                        for item in restored:
+                            print(f"  - {item}")
+                    continue
+                if cmd == "/context":
+                    print(session.format_context_status(color=color))
+                    continue
+                if cmd == "/compact":
+                    focus = text[len("/compact"):].strip() or None
+                    res_c = session.compact_with_model(focus=focus, err_stream=sys.stderr)
+                    if not res_c.get("compacted"):
+                        print(_c(YELLOW, res_c.get("reason") or "Nothing to compact.", color))
+                    else:
+                        print(
+                            _c(
+                                GREEN,
+                                f"✓ Compacted ({res_c['mode']}): ~{res_c['before_tokens']:,} -> ~{res_c['after_tokens']:,} tokens.",
+                                color,
+                            )
+                        )
+                        if autosave:
+                            try:
+                                session.save()
+                            except OSError:
+                                pass
+                    continue
+                if cmd == "/save":
+                    sname = text[len("/save"):].strip() or None
+                    try:
+                        rec = session.save(name=sname)
+                        label = f"{rec['name']} ({rec['id']})" if rec.get("name") else rec["id"]
+                        print(_c(GREEN, f"✓ Saved session: {label}", color))
+                    except OSError as exc:
+                        print(_c(RED, f"✗ Could not save session: {exc}", color))
+                    continue
+                if cmd == "/resume":
+                    ref = text[len("/resume"):].strip()
+                    if not ref:
+                        print("Usage: /resume <id|name>  (run /sessions to list saved sessions)")
+                        continue
+                    try:
+                        rec = load_session(ref, cwd=session.cwd)
+                        session.load_from_record(rec)
+                        label = rec.get("name") or rec.get("id")
+                        turns = sum(1 for m in session.messages if m.get("role") == "user")
+                        print(_c(GREEN, f"✓ Resumed session: {label} ({turns} turns)", color))
+                    except RuntimeError as exc:
+                        print(_c(RED, f"✗ {exc}", color))
+                    continue
+                if cmd == "/sessions":
+                    show_all = len(parts) >= 2 and parts[1].lower() == "all"
+                    rows = list_sessions(cwd=None if show_all else session.cwd, limit=20)
+                    if not rows:
+                        scope = "any workspace" if show_all else session.cwd
+                        print(f"  No saved sessions for {scope}.")
+                    else:
+                        print(f"\nSaved sessions ({'all workspaces' if show_all else session.cwd}):")
+                        for r in rows:
+                            tag = f" [{r['name']}]" if r.get("name") else ""
+                            ts = (r.get("updated_at") or "").replace("T", " ").rstrip("Z")
+                            print(f"  - {r['id']}{tag}  ({r['turns']} turns, {ts})  {r['preview']}")
+                        print()
+                    continue
+                if cmd == "/status":
+                    st = client.status(timeout=2.0)
+                    print(json.dumps(st, indent=2) if st else "  Server unavailable.")
+                    continue
+                print(_c(YELLOW, f"Unknown command: {cmd} (try /help)", color))
+                continue
+
+            try:
+                session.run_turn(text, interactive=interactive)
+                if autosave and any(m.get("role") == "user" for m in session.messages):
+                    try:
+                        session.save()
+                    except OSError:
+                        pass
+            except KeyboardInterrupt:
+                print("\n" + _c(YELLOW, "[interrupted]", color))
+                if not interactive:
+                    return 130
+            except Exception as exc:
+                print(f"\n{_c(RED, '✗', _use_color(sys.stderr))} {exc}", file=sys.stderr)
+    finally:
+        if live_prompt is not None:
+            live_prompt.save_history()
+        if rl_mod is not None and rl_hist_path is not None:
+            try:
+                rl_hist_path.parent.mkdir(parents=True, exist_ok=True)
+                rl_mod.write_history_file(str(rl_hist_path))
+            except Exception:
+                pass

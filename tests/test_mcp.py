@@ -89,6 +89,15 @@ def _alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    # In containers / PID namespaces, a terminated orphan may remain as a zombie (state 'Z')
+    # if PID 1 does not reap it promptly; os.kill(pid, 0) still succeeds for zombies.
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_txt.rfind(")")
+        if rparen != -1 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+            return False
+    except OSError:
+        pass
     return True
 
 

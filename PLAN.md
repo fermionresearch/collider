@@ -1,0 +1,160 @@
+# Fermion Collider Improvement Plan
+
+> Branch: `improvements` (branched from `main` @ `bc150b6`, `v1.0.13`)  
+> Working install: `collider-dev` (editable install in `~/.local/opt/fermion-venv`, leaving packaged `collider` untouched)
+
+---
+
+## 1. Overview
+
+### Current State
+Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency Python CLI (~2,600 lines across 6 modules) that connects to Neutrino-2 (`fermion serve`) or any OpenAI-compatible local server.
+
+| Module | Role |
+|---|---|
+| `collider_cli/cli.py` | CLI parser (`allow_abbrev=False`), subcommands (`cli`, `agent`, `chat`, `tools`, `status`, `doctor`, `update`), server/MCP lifecycle |
+| `collider_cli/agent.py` | `AgentSession` tool loop, streaming output, workspace write guardrail, loop breaker, heuristic context compaction, REPL |
+| `collider_cli/tools.py` | `ToolRegistry`, 6 core tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `terminal`), 3 extra tools, plugin loader |
+| `collider_cli/client.py` | Stdlib HTTP/SSE OpenAI client, `fermion serve` auto-spawner & process-group manager |
+| `collider_cli/mcp.py` | Zero-dependency JSON-RPC 2.0 stdio MCP client & config loader |
+| `collider_cli/update.py` | Self-updater (`pip` / `pipx` / `uv tool`) and cached daily PyPI version check |
+
+**Baseline tests:** `python3 -m unittest discover -s tests` → **114 / 115 passing** (1 failure in `tests/test_mcp.py::TestMCPProcessLifecycle::test_close_stops_server_and_its_children` to investigate in Phase 1).
+
+### Guiding Principles
+1. **Zero third-party runtime dependencies:** Stay 100% Python stdlib (`requires-python >= 3.10`, `<50ms` CLI startup).
+2. **Backward compatibility:** Preserve existing CLI flags, one-shot exit codes (`0` / `1` / `130`), small-file `read_file` output format, default 6-tool registry count (unless intentionally updated with tests), and clean `--help` output.
+3. **KV-cache friendliness:** Keep static system prompt content and tool schemas stable at the front of the prompt so local `fermion serve` prefix caching stays hot (especially important on 8 GB GPUs at 32K context).
+4. **Test-driven increments:** Every phase adds deterministic, mocked unit tests under `tests/` (no GPU or network required) and keeps the entire suite green.
+
+---
+
+## 2. Roadmap Summary
+
+| Phase | Focus | Primary Files |
+|---|---|---|
+| **Phase 1** | Coding Tools, Diffs, Safety & Bug Fixes | `tools.py`, `agent.py`, `cli.py`, `client.py`, `mcp.py` |
+| **Phase 2** | Sessions, Config, Project Instructions & Smart Context | `config.py` *(new)*, `sessions.py` *(new)*, `agent.py`, `cli.py` |
+| **Phase 3** | Terminal & REPL UX | `markdown.py` *(new)*, `agent.py` |
+| **Phase 4** | MCP Transport Expansion & Client Resilience | `mcp.py`, `client.py`, `agent.py` |
+
+---
+
+## 3. Detailed Phase Breakdown
+
+### Phase 1 — Coding Tools, Diffs, Safety & Bug Fixes
+
+**Goal:** Make code exploration and editing faster, transparent, and safer to run on real repositories.
+
+#### Deliverables
+1. **Colored Unified Diffs on File Edits (`agent.py` / `tools.py`)**
+   - Capture before/after snapshots for `edit_file` and `write_file` and print a concise, colored unified diff (`difflib.unified_diff`) in interactive sessions.
+   - Truncate very large diffs with a summary line (`+N / -M lines`) and add `--no-diff` / `/diff [on|off]` toggle.
+2. **Multi-Hunk Atomic `edit_file` (`tools.py`)**
+   - Extend `edit_file` to accept an optional `edits: [{old_text, new_text}]` array in addition to single `old_text` / `new_text` (fully backward compatible).
+   - Validate all hunks against the original file before writing; if any fails, leave the file untouched and report every failing hunk.
+   - Preserve existing line-ending style (`\r\n` vs `\n`) and UTF-8 BOM when editing.
+3. **File Discovery Tool (`glob_files` in `tools.py`)**
+   - Add a `glob_files(pattern, path=".", max_results=200)` tool using pure-Python `os.walk` + `fnmatch` / `Path.match` (pruning `.git`, `node_modules`, `.venv`, `__pycache__`, and never following symlink loops).
+   - Register under `--all-tools` initially (or promote to core if desired, updating `test_collider_oss.py`).
+4. **Parallel Read-Only Tool Execution (`agent.py`)**
+   - When the model emits multiple tool calls in a single turn and all/subsets are read-only (`read_file`, `list_dir`, `search_files`, `glob_files`), execute read-only batches concurrently via `concurrent.futures.ThreadPoolExecutor`.
+   - Append tool results to `self.messages` in the exact original `tool_calls` order so history stays deterministic.
+5. **Approval Modes & File Checkpoints (`agent.py`, `cli.py`)**
+   - Add `--approval` flag with three modes:
+     - `workspace` *(default — matches current behavior: prompts only for writes outside the workspace)*
+     - `edits` *(auto-approves file edits inside workspace, prompts before running mutating/destructive shell commands)*
+     - `ask` *(prompts before every file write/edit and shell command)*
+   - Improve shell risk detection (`rm`, `git reset`, `git clean`, `chmod`, `python -c`, `bash -c`, subshells).
+   - Maintain an in-session file backup stack so `/undo` can cleanly revert the last agent file modification (or turn's file edits).
+6. **Baseline Bug Fixes (`client.py`, `mcp.py`)**
+   - Wire up the unused `quiet` parameter in `ensure_local_server()` (`client.py`) so one-shot commands can stay clean on stderr.
+   - Investigate and resolve the baseline failure in `tests/test_mcp.py::TestMCPProcessLifecycle::test_close_stops_server_and_its_children`.
+
+#### Verification
+- Unit tests for atomic multi-hunk edits, diff formatting, `glob_files` symlink/prune safety, parallel tool ordering, approval prompts, `/undo` restoration, and `quiet=True`.
+
+---
+
+### Phase 2 — Sessions, Config, Project Instructions & Smart Context
+
+**Goal:** Eliminate repetitive CLI flags, persist work across terminal restarts, and make 32K-context sessions last much longer without losing important state.
+
+#### Deliverables
+1. **Persistent Configuration (`collider_cli/config.py`, `cli.py`)**
+   - Load user config from `~/.config/collider/config.json` (respecting `XDG_CONFIG_HOME`) and optional project override `.collider.json` in the workspace root.
+   - Precedence: `CLI flags > environment variables > project .collider.json > user config.json > built-in defaults`.
+   - Configurable keys: `base_url`, `model`, `kv`, `ctx`, `effort`, `temp`, `max_tokens`, `max_steps`, `all_tools`, `approval`, `show_thinking`, `show_diff`, `mcp_config`, `tool_modules`.
+2. **Automatic Project Instructions (`agent.py`)**
+   - Auto-discover `COLLIDER.md`, `AGENTS.md`, or `CLAUDE.md` from workspace root (and current directory if nested), bounded to a sensible size cap (e.g., 12 KB) with `--no-project-instructions` opt-out.
+   - Place cleanly inside the system prompt so it stays cached across turns.
+3. **Session Persistence (`collider_cli/sessions.py`, `agent.py`, `cli.py`)**
+   - Store sessions as JSON under `~/.fermion/sessions/<id>.json` with metadata (`id`, `name`, `cwd`, `model`, `created_at`, `updated_at`, `messages`).
+   - REPL commands: `/save [name]`, `/resume [id|name]`, `/sessions` (list recent sessions for current or all directories).
+   - CLI flags: `--continue` (resume most recent session for current `cwd`) and `--resume <id|name>`.
+4. **Persistent REPL History (`agent.py`)**
+   - Load and save `readline` history to `~/.fermion/collider_history` (capped to e.g. 2,000 entries, ignoring empty/duplicate lines).
+5. **Context Usage Meter & LLM-Assisted Compaction (`agent.py`)**
+   - Add `/context` command displaying estimated prompt tokens, last measured `prompt_tokens`, `context_window` capacity bar, % used, and last KV cache hit ratio.
+   - Add `/compact [focus]` command that asks the model to produce a concise structured summary of earlier turns (goals, decisions, modified files, open items), resets history to `[system, summary, recent_turns]`, and calls `client.reset_cache()` only when needed.
+   - Keep the existing heuristic `_compact()` as an automatic zero-extra-call fallback if context overflows mid-turn.
+
+#### Verification
+- Unit tests for config precedence & malformed config handling, project instruction discovery & size capping, session save/load round-trips, `--continue` matching by `cwd`, `/context` telemetry, and `/compact` history rewriting.
+
+---
+
+### Phase 3 — Terminal & REPL UX
+
+**Goal:** Make interactive terminal sessions feel crisp, responsive, and pleasant without pulling in external TUI libraries.
+
+#### Deliverables
+1. **Prefill Spinner & Elapsed Timer (`agent.py`)**
+   - Show a lightweight animated spinner with live elapsed seconds (`⠋ thinking... 3.2s`) on TTY streams while waiting for first token (TTFT) or during long-running tool calls.
+   - Erase the spinner cleanly (`\r\033[2K`) as soon as the first thinking/content chunk arrives; disable automatically when non-TTY or `NO_COLOR` is set.
+2. **Tab Completion (`agent.py`)**
+   - Register a `readline` completer supporting:
+     - Slash commands (`/help`, `/clear`, `/tools`, `/effort`, `/think`, `/diff`, `/undo`, `/context`, `/compact`, `/save`, `/resume`, `/sessions`, `/status`, `/exit`) and their arguments (e.g., `/effort <tab>` → `none|low|medium|high|xhigh`).
+     - Workspace file paths when typing `@path/to/...`.
+3. **`@file` Mention Expansion (`agent.py`)**
+   - Detect `@path/to/file` and `@path/to/file:10-40` tokens in user messages (ignoring emails or escaped `\@`).
+   - Inline referenced text cleanly as tagged context blocks before sending to the model (respecting binary checks and size limits, with clear warnings for missing files).
+4. **Lightweight Streaming ANSI Markdown Renderer (`collider_cli/markdown.py`)**
+   - Pure-stdlib incremental line/block renderer for headings, `**bold**`, `` `inline code` ``, bullet lists, and fenced code blocks (dimmed border + language label).
+   - Flushes line-by-line during streaming without breaking word flow; automatically disabled when piped / non-TTY or `--raw`.
+5. **Explicit Multiline Input (`agent.py`)**
+   - Keep existing `read_pasted_lines()` burst detection, and add explicit `"""` delimiter and trailing `\` line-continuation support so typing multiline prompts intentionally works reliably across Linux, macOS, and Windows.
+
+#### Verification
+- Unit tests for `@file` parsing (valid files, line ranges, binary files, email false-positives), incremental Markdown rendering edge cases (split tokens across chunks, unclosed fences, `NO_COLOR`), tab-completion candidates, and multiline continuation.
+
+---
+
+### Phase 4 — MCP Expansion & Client Reliability
+
+**Goal:** Support modern remote/local HTTP MCP servers and make client/server communication resilient to hiccups.
+
+#### Deliverables
+1. **Streamable HTTP & SSE MCP Transport (`collider_cli/mcp.py`)**
+   - Support MCP server entries configured with `"url"` (and optional `"headers"`, `"transport": "http"|"sse"`) in `mcpServers` JSON alongside existing stdio `"command"` entries.
+   - Implement JSON-RPC 2.0 over stdlib `http.client` (handling both JSON responses and `text/event-stream` responses, plus `Mcp-Session-Id` header tracking).
+2. **Dynamic Tool Refresh & MCP Resources (`collider_cli/mcp.py`, `agent.py`)**
+   - Handle `notifications/tools/list_changed` from stdio/HTTP MCP servers to refresh `ToolRegistry` entries on the fly.
+   - Optionally expose MCP `resources/list` and `resources/read` when advertised in server capabilities.
+3. **Structured Non-Text MCP Content Handling (`collider_cli/mcp.py`)**
+   - Format `resource` and `image` content blocks concisely (e.g., metadata + byte size instead of dumping huge base64 strings into the context window).
+4. **Client Connection Resilience (`collider_cli/client.py`)**
+   - Add bounded retry with exponential backoff for transient pre-stream connection/5xx errors (never retrying once output has started streaming).
+   - Reuse persistent HTTP keep-alive connections where safe, with clean reconnect on stale socket errors.
+
+#### Verification
+- Mocked local HTTP MCP server tests (Streamable HTTP JSON + SSE responses, session ID propagation, timeouts, auth headers, `tools/list_changed`), non-text content formatting tests, and transient-error retry tests.
+
+---
+
+## 4. Progress Tracking
+
+- [x] **Phase 1:** Coding Tools, Diffs, Safety & Bug Fixes
+- [x] **Phase 2:** Sessions, Config, Project Instructions & Smart Context
+- [x] **Phase 3:** Terminal & REPL UX
+- [x] **Phase 4:** MCP Expansion & Client Reliability
