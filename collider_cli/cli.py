@@ -125,7 +125,12 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    class _P(argparse.ArgumentParser):  # options by full name only (no prefix matching), subcommands included
+        def __init__(self, *a, **k):
+            k.setdefault("allow_abbrev", False)
+            super().__init__(*a, **k)
+
+    ap = _P(
         prog="collider",
         description=(
             f"Fermion Collider v{__version__} (Apache-2.0): the open-source agent interface for Neutrino-2, "
