@@ -11,11 +11,12 @@ from .client import (
     parse_ctx_tokens,
     resolve_kv_alias,
 )
-from .config import CustomCommand, load_config, load_custom_commands, load_profiles, load_project_instructions
+from .config import CustomCommand, load_config, load_custom_commands, load_profiles, load_project_instructions, save_user_config_updates
+from .hooks import HookRunner, HookSpec, load_hooks
 from .mcp import HTTPMCPServerBridge, MCPServerBridge, load_mcp_servers_from_config
 from .sessions import export_session_markdown, latest_session, list_sessions, load_session, save_session
 from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
-from .tools import ToolRegistry, ToolSpec, register_builtin_tools
+from .tools import ToolRegistry, ToolSpec, html_to_markdown, parse_ddg_lite_html, register_builtin_tools
 
 __version__ = "1.0.13"
 
@@ -25,6 +26,8 @@ __all__ = [
     "ColliderClient",
     "CustomCommand",
     "HTTPMCPServerBridge",
+    "HookRunner",
+    "HookSpec",
     "KV_AUTO_COMPACT_MIN_CTX",
     "KV_PUBLIC_CHOICES",
     "MCPServerBridge",
@@ -37,19 +40,23 @@ __all__ = [
     "get_theme",
     "gradient_rule",
     "gradient_text",
+    "html_to_markdown",
     "kv_display_label",
     "latest_session",
     "list_sessions",
     "load_config",
     "load_custom_commands",
+    "load_hooks",
     "load_mcp_servers_from_config",
     "load_profiles",
     "load_project_instructions",
     "load_session",
     "parse_ctx_tokens",
+    "parse_ddg_lite_html",
     "register_builtin_tools",
     "resolve_kv_alias",
     "run_agent_session",
     "save_session",
+    "save_user_config_updates",
     "shimmer_text",
 ]

@@ -27,6 +27,7 @@ from .client import (
     local_cache_label,
 )
 from .config import load_config, load_custom_commands, load_profiles, load_project_instructions
+from .hooks import load_hooks
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .sessions import latest_session, load_session
 from .theme import THEME_CHOICES
@@ -190,6 +191,11 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         "--no-project-instructions",
         action="store_true",
         help="Do not auto-load COLLIDER.md, AGENTS.md, or CLAUDE.md into the system prompt",
+    )
+    p.add_argument(
+        "--no-hooks",
+        action="store_true",
+        help="Do not load pre/post-tool shell hooks from hooks.json",
     )
 
 
@@ -491,6 +497,9 @@ def _apply_config(
         args.raw_output = cfg["raw_output"]
     if "theme" in cfg and cfg["theme"] in THEME_CHOICES and can_set("theme"):
         args.theme = str(cfg["theme"])
+    if "search_url" in cfg and isinstance(cfg["search_url"], str) and cfg["search_url"].strip():
+        if not os.environ.get("COLLIDER_SEARCH_URL"):
+            os.environ["COLLIDER_SEARCH_URL"] = cfg["search_url"].strip()
     if "bell_after_s" in cfg and isinstance(cfg["bell_after_s"], (int, float)) and cfg["bell_after_s"] >= 0 and can_set("bell_after_s"):
         args.bell_after_s = float(cfg["bell_after_s"])
     if "all_tools" in cfg and isinstance(cfg["all_tools"], bool) and can_set("all_tools"):
@@ -542,6 +551,7 @@ def _cmd_run(args) -> int:
 
         profiles = {} if getattr(args, "no_config", False) else load_profiles(os.getcwd())
         custom_cmds = load_custom_commands(os.getcwd())
+        hooks = None if (getattr(args, "no_hooks", False) or getattr(args, "no_config", False)) else load_hooks(os.getcwd())
 
         reg, bridges = _build_registry(
             no_tools=bool(args.no_tools),
@@ -580,6 +590,7 @@ def _cmd_run(args) -> int:
             show_diff=bool(getattr(args, "show_diff", True)),
             raw_output=bool(getattr(args, "raw_output", False)),
             theme=str(getattr(args, "theme", "default") or "default"),
+            hook_runner=hooks,
             bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
         )

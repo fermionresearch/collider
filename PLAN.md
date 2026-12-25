@@ -42,6 +42,8 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 | **Phase 7** | Cyberpunk & TrueColor Gradient Themeing | `theme.py` *(new)*, `prompt.py`, `markdown.py`, `agent.py`, `cli.py`, `config.py` |
 | **Phase 8** | Multimodal Vision, Wayland Clipboard & Clean Web Fetch | `agent.py`, `prompt.py`, `tools.py`, `sessions.py` |
 | **Phase 9** | Pre-Apply Diff Approval, Background Processes & Shimmer Polish | `tools.py`, `agent.py`, `prompt.py`, `config.py` |
+| **Phase 10** | Plan Mode, Checklists, `/rewind` & `/fork`, and Subagent Delegation | `tools.py`, `agent.py`, `prompt.py` |
+| **Phase 11** | Lifecycle Hooks, Zero-Key `web_search` & `/stats` Telemetry | `hooks.py` *(new)*, `tools.py`, `agent.py`, `prompt.py` |
 
 ---
 
@@ -263,6 +265,43 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 
 ---
 
+### Phase 10 — Plan Mode, Checklists, `/rewind` & `/fork`, and Subagent Delegation
+
+**Goal:** Give local 32K-context models strong workflow structure (read-only planning, live task checklists, turn+file time-travel, session branching, and isolated read-only subagent research).
+
+#### Deliverables
+1. **Read-Only Plan Mode (`/plan`, `/go`) (`agent.py`, `prompt.py`)**
+   - `/plan [on|off|prompt]` switches the session to read-only tools only (`spec.read_only`) with defense-in-depth enforcement and `[PLAN]` indicator in the framed footer; `/go [note]` exits Plan Mode and kicks off execution.
+2. **In-Session Task Checklist (`update_tasks` tool + `/tasks`) (`tools.py`, `agent.py`, `prompt.py`)**
+   - Lets the model maintain a live structured checklist rendered in the active theme (`✓`, `▸`, `○`, `–`) directly under tool calls and inspectable/clearable via `/tasks [clear]`.
+3. **Time-Travel `/rewind [N]` & `/fork [name]` (`agent.py`, `prompt.py`)**
+   - `/rewind [N]` rolls back both conversation history and all file edits made in the last `N` turns and resets server KV cache.
+   - `/fork [name]` saves the current conversation under a brand-new session ID without mutating the original saved session.
+4. **Isolated Read-Only Subagent (`delegate` tool) (`tools.py`, `agent.py`)**
+   - Spawns a fresh read-only child `AgentSession` (no nested recursion) for deep codebase exploration/summarization and returns only the concise summary to the parent context window.
+
+#### Verification
+- Unit tests for Plan Mode tool filtering & write blocking, `/go` transition, `update_tasks` rendering & `/tasks`, `/rewind` multi-turn message + file rollback, `/fork` independent session IDs, and `delegate` isolated child execution against `ScriptedServer`.
+
+---
+
+### Phase 11 — Lifecycle Hooks, Zero-Key `web_search` & `/stats` Telemetry
+
+**Goal:** Add extensible pre/post-tool automation hooks, zero-API-key web search, and cumulative session performance telemetry.
+
+#### Deliverables
+1. **Lifecycle Hooks (`collider_cli/hooks.py`, `agent.py`)**
+   - Auto-load `~/.config/collider/hooks.json` and `.collider/hooks.json` supporting `pre_tool` (can inspect/block tool calls via non-zero exit code) and `post_tool` (e.g., auto-format/lint/test after `edit_file`/`write_file`) shell hooks with per-hook timeouts and tool-name matchers.
+2. **Zero-Key `web_search` Tool (`tools.py`, `config.py`)**
+   - Pure-stdlib `web_search(query, max_results=5)` querying DuckDuckGo Lite HTML (or optional `"search_url"` SearXNG endpoint in `config.json`) under `--all-tools`, returning clean titles, URLs, and snippets.
+3. **Session Telemetry (`/stats`) (`agent.py`, `prompt.py`)**
+   - Track cumulative prompt/completion tokens, cached token ratio, average `tok/s`, session duration, and tool-call counts by tool name, rendered cleanly via `/stats`.
+
+#### Verification
+- Unit tests for `pre_tool` allow/block hooks, `post_tool` output feedback, HTML result parsing in `web_search` (against mocked local HTTP server), and `/stats` aggregation.
+
+---
+
 ## 4. Progress Tracking
 
 - [x] **Phase 1:** Coding Tools, Diffs, Safety & Bug Fixes
@@ -274,3 +313,5 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 - [x] **Phase 7:** Cyberpunk & TrueColor Gradient Themeing
 - [x] **Phase 8:** Multimodal Vision, Wayland Clipboard & Clean Web Fetch
 - [x] **Phase 9:** Pre-Apply Diff Approval, Background Processes & TUI Polish
+- [x] **Phase 10:** Plan Mode, Checklists, `/rewind` & `/fork`, and Subagent Delegation
+- [x] **Phase 11:** Lifecycle Hooks, Zero-Key `web_search` & `/stats` Telemetry

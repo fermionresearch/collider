@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import deque
 from dataclasses import dataclass
@@ -113,9 +114,20 @@ class ToolRegistry:
         self._tools: Dict[str, ToolSpec] = {}
         self._refresh_hooks: List[Callable[[], None]] = []
         self._shell_output_cb: Optional[Callable[[str], None]] = None
+        self._tasks_cb: Optional[Callable[[List[Dict[str, str]]], str]] = None
+        self._delegate_cb: Optional[Callable[[str, int], str]] = None
 
     def set_shell_output_callback(self, fn: Optional[Callable[[str], None]]) -> None:
         self._shell_output_cb = fn
+
+    def set_session_callbacks(
+        self,
+        *,
+        tasks_cb: Optional[Callable[[List[Dict[str, str]]], str]] = None,
+        delegate_cb: Optional[Callable[[str, int], str]] = None,
+    ) -> None:
+        self._tasks_cb = tasks_cb
+        self._delegate_cb = delegate_cb
 
     def add_refresh_hook(self, fn: Callable[[], None]) -> None:
         if fn not in self._refresh_hooks:
@@ -425,6 +437,69 @@ class _HTMLToMarkdown(html.parser.HTMLParser):
         lines = [ln.rstrip() for ln in raw.splitlines()]
         cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
         return cleaned.strip()
+
+
+class _DDGLiteParser(html.parser.HTMLParser):
+    """Parse DuckDuckGo Lite HTML search results into `(title, url, snippet)` tuples."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: List[Dict[str, str]] = []
+        self._in_link = False
+        self._in_snippet = False
+        self._cur_href = ""
+        self._cur_title: List[str] = []
+        self._cur_snippet: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_d = dict(attrs)
+        cls = (attr_d.get("class") or "").lower()
+        if t == "a" and "result-link" in cls:
+            self._in_link = True
+            self._cur_href = str(attr_d.get("href") or "").strip()
+            self._cur_title = []
+        elif t == "td" and "result-snippet" in cls:
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "a" and self._in_link:
+            self._in_link = False
+            title = " ".join("".join(self._cur_title).split())
+            url = self._cur_href
+            # Unwrap DDG redirect URLs (`//duckduckgo.com/l/?uddg=...`)
+            if "uddg=" in url:
+                parsed = urllib.parse.urlparse(url)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if qs.get("uddg"):
+                    url = qs["uddg"][0]
+            if url.startswith("//"):
+                url = "https:" + url
+            if title and url:
+                self.results.append({"title": title, "url": url, "snippet": ""})
+        elif t == "td" and self._in_snippet:
+            self._in_snippet = False
+            snip = " ".join("".join(self._cur_snippet).split())
+            if self.results and snip and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snip
+
+    def handle_data(self, data: str) -> None:
+        if self._in_link:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+
+def parse_ddg_lite_html(html_text: str, max_results: int = 5) -> List[Dict[str, str]]:
+    parser = _DDGLiteParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return []
+    return parser.results[: max(1, int(max_results))]
 
 
 def html_to_markdown(html_text: str) -> str:
@@ -1364,6 +1439,59 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
         registry.register(spec)
 
     if include_extra:
+        def _web_search(args: Dict[str, Any], _base_dir: str) -> str:
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return json.dumps({"error": "query is required"})
+            try:
+                max_results = max(1, min(10, int(args.get("max_results") or 5)))
+            except (TypeError, ValueError):
+                max_results = 5
+            endpoint = str(args.get("endpoint") or os.environ.get("COLLIDER_SEARCH_URL") or "").strip()
+            encoded_q = urllib.parse.quote_plus(query)
+            if endpoint:
+                sep = "&" if "?" in endpoint else "?"
+                url = f"{endpoint}{sep}q={encoded_q}&format=json"
+                req = urllib.request.Request(url, headers={"User-Agent": "FermionCollider/1.0", "Accept": "application/json, text/html"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    ctype = (r.headers.get("Content-Type") or "").lower()
+                    body = r.read(256 * 1024).decode("utf-8", errors="replace")
+                if "json" in ctype or body.lstrip().startswith("{"):
+                    data = json.loads(body)
+                    raw_res = data.get("results") if isinstance(data, dict) else []
+                    items = [
+                        {
+                            "title": str(x.get("title") or "").strip(),
+                            "url": str(x.get("url") or "").strip(),
+                            "snippet": str(x.get("content") or x.get("snippet") or "").strip(),
+                        }
+                        for x in (raw_res or [])[:max_results]
+                        if isinstance(x, dict) and x.get("url")
+                    ]
+                else:
+                    items = parse_ddg_lite_html(body, max_results=max_results)
+            else:
+                url = f"https://lite.duckduckgo.com/lite/?q={encoded_q}"
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) FermionCollider/1.0",
+                        "Accept": "text/html",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    body = r.read(512 * 1024).decode("utf-8", errors="replace")
+                items = parse_ddg_lite_html(body, max_results=max_results)
+
+            if not items:
+                return "(no search results)"
+            lines: List[str] = []
+            for idx, it in enumerate(items, 1):
+                lines.append(f"{idx}. {it['title']}\n   {it['url']}")
+                if it.get("snippet"):
+                    lines.append(f"   {it['snippet'][:300]}")
+            return "\n".join(lines)
+
         def _web_fetch(args: Dict[str, Any], _base_dir: str) -> str:
             url = str(args.get("url", "")).strip()
             if not (url.startswith("http://") or url.startswith("https://")):
@@ -1473,6 +1601,38 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                 return json.dumps({"error": "id is required"})
             return json.dumps(_BG_MANAGER.stop(pid_key), ensure_ascii=False)
 
+        def _update_tasks(args: Dict[str, Any], _base_dir: str) -> str:
+            raw_tasks = args.get("tasks")
+            if not isinstance(raw_tasks, list):
+                return json.dumps({"error": "tasks must be a list of {title, status} objects"})
+            valid_statuses = {"pending", "in_progress", "done", "skipped"}
+            cleaned: List[Dict[str, str]] = []
+            for item in raw_tasks[:20]:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or "").strip()
+                status = str(item.get("status") or "pending").strip().lower()
+                if not title:
+                    continue
+                if status not in valid_statuses:
+                    status = "pending"
+                cleaned.append({"title": title[:120], "status": status})
+            if registry._tasks_cb is not None:
+                return registry._tasks_cb(cleaned)
+            return json.dumps({"ok": True, "tasks": cleaned}, ensure_ascii=False)
+
+        def _delegate(args: Dict[str, Any], _base_dir: str) -> str:
+            task = str(args.get("task") or "").strip()
+            if not task:
+                return json.dumps({"error": "task is required"})
+            try:
+                max_steps = max(1, min(20, int(args.get("max_steps") or 12)))
+            except (TypeError, ValueError):
+                max_steps = 12
+            if registry._delegate_cb is None:
+                return json.dumps({"error": "delegate is only available inside an active AgentSession"})
+            return registry._delegate_cb(task, max_steps)
+
         for spec in (
             ToolSpec(
                 name="glob_files",
@@ -1488,6 +1648,20 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                     "required": ["pattern"],
                 },
                 handler=_glob_files,
+                read_only=True,
+            ),
+            ToolSpec(
+                name="web_search",
+                description="Search the web for documentation, answers, or URLs (zero API key; uses DuckDuckGo Lite or configured search_url).",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query string."},
+                        "max_results": {"type": "integer", "description": "Max results to return (default 5, max 10)."},
+                    },
+                    "required": ["query"],
+                },
+                handler=_web_search,
                 read_only=True,
             ),
             ToolSpec(
@@ -1565,6 +1739,44 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                     "required": ["id"],
                 },
                 handler=_stop_process,
+            ),
+            ToolSpec(
+                name="update_tasks",
+                description="Update the session's live task checklist to track multi-step progress.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "description": "Ordered list of tasks (replacing previous checklist).",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped"]},
+                                },
+                                "required": ["title", "status"],
+                            },
+                        }
+                    },
+                    "required": ["tasks"],
+                },
+                handler=_update_tasks,
+                read_only=True,
+            ),
+            ToolSpec(
+                name="delegate",
+                description="Run an isolated read-only subagent with a fresh context window to research files or summarize logs and return a concise answer.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "task": {"type": "string", "description": "Self-contained read-only research or analysis prompt for the subagent."},
+                        "max_steps": {"type": "integer", "description": "Max tool steps for the subagent (default 12, max 20)."},
+                    },
+                    "required": ["task"],
+                },
+                handler=_delegate,
+                read_only=True,
             ),
         ):
             registry.register(spec)

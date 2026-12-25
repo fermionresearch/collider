@@ -5,6 +5,7 @@ import base64
 import concurrent.futures
 import datetime
 import difflib
+import io
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .client import ColliderClient
 from .config import CustomCommand, save_user_config_updates, user_config_path
+from .hooks import HookRunner
 from .markdown import MarkdownStreamer
 from .prompt import InteractivePrompt, SlashCommandSpec, install_readline_completer, supports_live_prompt
 from .sessions import export_session_markdown, history_file, list_sessions, load_session, save_session
@@ -1100,6 +1102,7 @@ class AgentSession:
         show_diff: bool = True,
         raw_output: bool = False,
         theme: str = "default",
+        hook_runner: Optional[HookRunner] = None,
         confirm=None,
         context_window: Optional[int] = None,
         session_id: Optional[str] = None,
@@ -1127,6 +1130,7 @@ class AgentSession:
         self.show_diff = bool(show_diff)
         self.raw_output = bool(raw_output)
         self.theme: Theme = get_theme(theme)
+        self.hook_runner: Optional[HookRunner] = hook_runner
         self.confirm = confirm  # callable(question) -> "y" | "a" | "n"; None means not interactive
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         if initial_messages:
@@ -1137,13 +1141,28 @@ class AgentSession:
         self._last_prompt_tokens = 0
         self._last_prompt_chars = 0
         self._last_cached_tokens = 0
+        self._session_started_at = time.monotonic()
+        self._model_calls = 0
+        self._total_prompt_tokens = 0
+        self._total_cached_tokens = 0
+        self._total_completion_tokens = 0
+        self._tps_samples: List[float] = []
+        self._tool_counts: Dict[str, int] = {}
         self._undo_stack: List[List[Dict[str, Any]]] = []
+        self._turn_history: List[Dict[str, Any]] = []
         self._pending_images: List[Tuple[Dict[str, Any], str]] = []
+        self.plan_mode: bool = False
+        self.tasks: List[Dict[str, str]] = []
         self.session_id: Optional[str] = session_id
         self.session_name: Optional[str] = session_name
         self.session_created_at: Optional[str] = session_created_at
         schemas = registry.openai_schemas() if self.tools_enabled else []
         self._schema_tokens = int(len(json.dumps(schemas)) / 3.0) if schemas else 0
+        if self.registry is not None:
+            self.registry.set_session_callbacks(
+                tasks_cb=self._handle_update_tasks,
+                delegate_cb=self._handle_delegate,
+            )
 
     _WRITE_TOOLS = {"write_file": ("path",), "edit_file": ("path",), "delete_file": ("path",), "move_file": ("src", "dst")}
 
@@ -1330,11 +1349,7 @@ class AgentSession:
         after_txt = None if after_bytes is None else after_bytes.decode("utf-8", errors="replace")
         return format_unified_diff(self._display_path(p), before_txt, after_txt, color=color, theme=self.theme)
 
-    def undo_last(self) -> List[str]:
-        """Revert the file modifications recorded in the most recent turn. Returns human-readable descriptions."""
-        if not self._undo_stack:
-            return []
-        changes = self._undo_stack.pop()
+    def _revert_change_list(self, changes: List[Dict[str, Any]]) -> List[str]:
         restored: List[str] = []
         for ch in reversed(changes):
             tool = ch["tool"]
@@ -1359,6 +1374,14 @@ class AgentSession:
                 if p.is_file():
                     p.unlink()
                     restored.append(f"removed created file {self._display_path(p)}")
+        return restored
+
+    def undo_last(self) -> List[str]:
+        """Revert the file modifications recorded in the most recent turn. Returns human-readable descriptions."""
+        if not self._undo_stack:
+            return []
+        changes = self._undo_stack.pop()
+        restored = self._revert_change_list(changes)
         if restored and len(self.messages) > 1:
             self.messages.append({
                 "role": "user",
@@ -1370,8 +1393,120 @@ class AgentSession:
             })
         return restored
 
+    def rewind(self, turns: int = 1) -> Dict[str, Any]:
+        """Roll back both conversation messages and file modifications by up to `turns` turns."""
+        n = max(1, int(turns or 1))
+        if not self._turn_history:
+            return {"rewound_turns": 0, "restored_files": [], "remaining_turns": 0}
+        actual = min(n, len(self._turn_history))
+        popped = [self._turn_history.pop() for _ in range(actual)]
+        restored: List[str] = []
+        for entry in popped:
+            ch = entry.get("changes") or []
+            if ch:
+                restored.extend(self._revert_change_list(ch))
+                if self._undo_stack and self._undo_stack[-1] is ch:
+                    self._undo_stack.pop()
+        target_msg_len = popped[-1]["msg_start"]
+        del self.messages[target_msg_len:]
+        self._last_prompt_tokens = 0
+        self._last_prompt_chars = 0
+        self._last_cached_tokens = 0
+        self.client.reset_cache()
+        return {
+            "rewound_turns": actual,
+            "restored_files": restored,
+            "remaining_turns": sum(1 for m in self.messages if m.get("role") == "user"),
+        }
+
+    def fork(self, name: Optional[str] = None) -> Dict[str, Any]:
+        """Branch the current conversation into a new saved session ID without mutating the original."""
+        rec = save_session(
+            self.messages,
+            cwd=self.cwd,
+            model=self.client.model,
+            effort=self.effort,
+            name=(name.strip() if isinstance(name, str) and name.strip() else None),
+            session_id=None,
+            created_at=None,
+        )
+        self.session_id = str(rec["id"])
+        self.session_name = rec.get("name")
+        self.session_created_at = rec.get("created_at")
+        return rec
+
+    def _handle_update_tasks(self, cleaned_tasks: List[Dict[str, str]]) -> str:
+        self.tasks = list(cleaned_tasks)
+        return json.dumps({"ok": True, "count": len(self.tasks), "tasks": self.tasks}, ensure_ascii=False)
+
+    def format_tasks(self, *, color: bool = False) -> str:
+        if not self.tasks:
+            return "  (no tasks tracked yet)"
+        th = self.theme
+        icons = {
+            "done": th.style(th.success, "✓", color),
+            "in_progress": th.style(th.accent, "▸", color),
+            "pending": th.style(th.muted, "○", color),
+            "skipped": th.style(th.warning, "–", color),
+        }
+        lines: List[str] = []
+        for item in self.tasks:
+            st = item.get("status", "pending")
+            title = item.get("title", "")
+            mark = icons.get(st, "○")
+            styled_title = th.style(th.muted, title, color) if st in ("done", "skipped") else title
+            lines.append(f"    {mark} {styled_title}")
+        return "\n".join(lines)
+
+    def _handle_delegate(self, task: str, max_steps: int) -> str:
+        """Run an isolated read-only child `AgentSession` to research a sub-task cleanly."""
+        ro_reg = ToolRegistry()
+        if self.registry is not None:
+            for spec in self.registry.list_tools():
+                if spec.read_only and spec.name not in ("delegate", "update_tasks"):
+                    ro_reg.register(spec)
+        child = AgentSession(
+            self.client,
+            ro_reg if ro_reg.names() else None,
+            cwd=self.cwd,
+            effort="low",
+            temperature=min(self.temperature, 0.3),
+            max_tokens=min(self.max_tokens, 4096),
+            max_steps=max(1, min(20, int(max_steps))),
+            show_thinking=False,
+            allow_outside_workspace=False,
+            approval="workspace",
+            show_diff=False,
+            raw_output=True,
+            context_window=self.context_window,
+        )
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        try:
+            res = child.run_turn(task, interactive=False, out_stream=out_buf, err_stream=err_buf)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "summary": (res.get("content") or "").strip(),
+                    "steps": res.get("steps", 1),
+                    "tools_used": res.get("tools") or [],
+                },
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            return json.dumps({"error": f"subagent failed: {exc}"}, ensure_ascii=False)
+
+    def _active_tool_schemas(self) -> Optional[List[Dict[str, Any]]]:
+        if not self.tools_enabled or self.registry is None:
+            return None
+        if not self.plan_mode:
+            return self.registry.openai_schemas()
+        ro = [spec.to_openai_schema() for spec in self.registry.list_tools() if spec.read_only]
+        return ro or None
+
     def _is_parallel_safe(self, fn_name: str, raw_args: Any) -> bool:
         if self.registry is None:
+            return False
+        if self.hook_runner is not None and self.hook_runner.active:
             return False
         spec = self.registry.get(fn_name)
         if spec is None or not spec.read_only:
@@ -1385,9 +1520,18 @@ class AgentSession:
     def reset(self) -> None:
         self.messages = [{"role": "system", "content": self.system_prompt}]
         self._undo_stack.clear()
+        self._turn_history.clear()
+        self.tasks.clear()
         self._last_prompt_tokens = 0
         self._last_prompt_chars = 0
         self._last_cached_tokens = 0
+        self._session_started_at = time.monotonic()
+        self._model_calls = 0
+        self._total_prompt_tokens = 0
+        self._total_cached_tokens = 0
+        self._total_completion_tokens = 0
+        self._tps_samples.clear()
+        self._tool_counts.clear()
         self.session_id = None
         self.session_name = None
         self.session_created_at = None
@@ -1481,6 +1625,8 @@ class AgentSession:
                 msgs.append(dict(m))
         self.messages = msgs
         self._undo_stack.clear()
+        self._turn_history.clear()
+        self.tasks.clear()
         self._last_prompt_tokens = 0
         self._last_prompt_chars = 0
         self._last_cached_tokens = 0
@@ -1537,6 +1683,49 @@ class AgentSession:
             lines.append(
                 f"  Last turn: {st['last_prompt_tokens']:,} prompt tokens ({st['last_cache_pct']}% KV cached)"
             )
+        return "\n".join(lines)
+
+    def session_stats(self) -> Dict[str, Any]:
+        elapsed = round(max(0.0, time.monotonic() - self._session_started_at), 1)
+        avg_tps = round(sum(self._tps_samples) / len(self._tps_samples), 1) if self._tps_samples else 0.0
+        cache_pct = (
+            int(round(100.0 * self._total_cached_tokens / self._total_prompt_tokens))
+            if self._total_prompt_tokens > 0
+            else 0
+        )
+        return {
+            "elapsed_s": elapsed,
+            "model_calls": self._model_calls,
+            "total_prompt_tokens": self._total_prompt_tokens,
+            "total_cached_tokens": self._total_cached_tokens,
+            "cache_hit_pct": cache_pct,
+            "total_completion_tokens": self._total_completion_tokens,
+            "avg_decode_tok_s": avg_tps,
+            "tool_calls": dict(self._tool_counts),
+            "total_tool_calls": sum(self._tool_counts.values()),
+        }
+
+    def format_session_stats(self, *, color: bool = False) -> str:
+        st = self.session_stats()
+        th = self.theme
+        hdr = (
+            gradient_text("Session Telemetry", th.banner_stops, color=True, bold=True)
+            if (color and th.banner_stops and not th.mono)
+            else th.style(th.accent, "Session Telemetry", color)
+        )
+        lines = [
+            hdr,
+            f"  Model      : {self.client.model} ({self.client.base_url})",
+            f"  Duration   : {st['elapsed_s']:.1f}s across {st['model_calls']} model call(s)",
+            f"  Tokens     : {st['total_prompt_tokens']:,} in ({st['cache_hit_pct']}% KV cached) · {st['total_completion_tokens']:,} out",
+        ]
+        if st["avg_decode_tok_s"] > 0:
+            lines.append(f"  Avg speed  : {st['avg_decode_tok_s']:.1f} tok/s")
+        if st["tool_calls"]:
+            top = ", ".join(f"{k}×{v}" for k, v in sorted(st["tool_calls"].items(), key=lambda kv: (-kv[1], kv[0])))
+            lines.append(f"  Tools ({st['total_tool_calls']}) : {top}")
+        else:
+            lines.append("  Tools (0)  : none")
         return "\n".join(lines)
 
     def compact_with_model(self, focus: Optional[str] = None, *, err_stream=None) -> Dict[str, Any]:
@@ -1762,11 +1951,21 @@ class AgentSession:
                     on_content=on_ct,
                 )
                 st_info = res.get("stats") or {}
-                pt = int(st_info.get("prompt_tokens") or (res.get("usage") or {}).get("prompt_tokens") or 0)
+                usage_info = res.get("usage") or {}
+                pt = int(st_info.get("prompt_tokens") or usage_info.get("prompt_tokens") or 0)
+                ct_tok = int(st_info.get("completion_tokens") or usage_info.get("completion_tokens") or 0)
+                cached_tok = int(st_info.get("cached_tokens") or 0)
+                tps_val = float(st_info.get("decode_tok_s") or 0.0)
+                self._model_calls += 1
+                self._total_prompt_tokens += pt
+                self._total_cached_tokens += cached_tok
+                self._total_completion_tokens += ct_tok
+                if tps_val > 0:
+                    self._tps_samples.append(tps_val)
                 if pt > 0:
                     self._last_prompt_tokens = pt
                     self._last_prompt_chars = self._msg_chars(msgs)
-                    self._last_cached_tokens = int(st_info.get("cached_tokens") or 0)
+                    self._last_cached_tokens = cached_tok
                 return res
             except RuntimeError as exc:
                 msg = str(exc)
@@ -1834,7 +2033,7 @@ class AgentSession:
             user_content = expanded_text
         self.messages.append({"role": "user", "content": user_content})
         try:
-            return self._run_turn(interactive=interactive, out_stream=out_stream, err_stream=err_stream)
+            return self._run_turn(interactive=interactive, out_stream=out_stream, err_stream=err_stream, msg_start=n_before)
         except KeyboardInterrupt:
             self._close_interrupted_turn(n_before)
             raise
@@ -1849,16 +2048,17 @@ class AgentSession:
                 self.messages.append({"role": "assistant", "content": f"(Stopped by an error before finishing: {exc})"})
             raise
 
-    def _run_turn(self, *, interactive: bool, out_stream, err_stream) -> Dict[str, Any]:
+    def _run_turn(self, *, interactive: bool, out_stream, err_stream, msg_start: Optional[int] = None) -> Dict[str, Any]:
         out = out_stream or sys.stdout
         err = err_stream or sys.stderr
         color = _use_color(out)
-        tools_schema = self.registry.openai_schemas() if self.tools_enabled else None
+        tools_schema = self._active_tool_schemas()
         used_tools: List[str] = []
         last_res: Dict[str, Any] = {}
         repeats: Dict[str, int] = {}  # (call, result) -> times seen this turn
         turn_changes: List[Dict[str, Any]] = []
         wrap_up: Optional[str] = None  # set when the turn must end: the reason, sent to the model with a last call
+        start_idx = msg_start if msg_start is not None else max(1, len(self.messages) - 1)
 
         try:
             return self._run_turn_loop(
@@ -1876,6 +2076,8 @@ class AgentSession:
         finally:
             if turn_changes:
                 self._undo_stack.append(turn_changes)
+            if len(self.messages) > start_idx:
+                self._turn_history.append({"msg_start": start_idx, "changes": turn_changes})
 
     def _run_turn_loop(
         self,
@@ -1894,7 +2096,7 @@ class AgentSession:
         for step in range(self.max_steps + 1):
             if self.tools_enabled and self.registry is not None:
                 self.registry.refresh()
-                tools_schema = self.registry.openai_schemas()
+                tools_schema = self._active_tool_schemas()
             if step == self.max_steps and wrap_up is None:
                 wrap_up = (f"[Collider: this turn has used its limit of {self.max_steps} tool steps. Do not call any "
                            "more tools. Tell the user what you did, what you found, and what is left to do.]")
@@ -1991,7 +2193,21 @@ class AgentSession:
                     return
                 write_content(chunk)
 
-            extra = [{"role": "user", "content": wrap_up}] if wrap_up else None
+            extra_msgs: List[Dict[str, Any]] = []
+            if self.plan_mode and step == 0:
+                extra_msgs.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "[PLAN MODE ACTIVE — READ-ONLY] Explore the codebase using read-only tools only. "
+                            "Do NOT edit files or run shell commands. Present a clear, concrete step-by-step plan "
+                            "and wait for the user to exit Plan Mode (/go or /plan off) before making changes."
+                        ),
+                    }
+                )
+            if wrap_up:
+                extra_msgs.append({"role": "user", "content": wrap_up})
+            extra = extra_msgs or None
             spinner.start()
             try:
                 res = self._complete_fitting(tools_schema, on_th, on_ct, err, extra=extra)
@@ -2070,6 +2286,7 @@ class AgentSession:
                     skip_diff: bool = False,
                 ) -> None:
                     nonlocal wrap_up
+                    self._tool_counts[fn_name] = self._tool_counts.get(fn_name, 0) + 1
                     is_err = tool_out.startswith('{"error"')
                     note = f"  ({len(tool_out)} chars, {ms:.0f}ms{', error' if is_err else ''})\n"
                     t_stream.write(_c(DIM, note, t_color))
@@ -2079,6 +2296,24 @@ class AgentSession:
                         diff_txt = self._record_and_format_diff(snap, turn_changes, color=t_color)
                         if diff_txt and interactive and not skip_diff:
                             t_stream.write(diff_txt)
+                    if not is_err and fn_name == "update_tasks" and interactive and self.tasks:
+                        t_stream.write(self.format_tasks(color=t_color) + "\n")
+                    if self.hook_runner is not None and self.hook_runner.active:
+                        try:
+                            parsed_h = json.loads(fn_args) if isinstance(fn_args, str) and fn_args.strip() else (fn_args if isinstance(fn_args, dict) else {})
+                        except Exception:
+                            parsed_h = {}
+                        post_notes = self.hook_runner.run_post_tool(
+                            fn_name,
+                            parsed_h if isinstance(parsed_h, dict) else {},
+                            tool_out,
+                            is_error=is_err,
+                            cwd=self.cwd,
+                        )
+                        for pnote in post_notes:
+                            tool_out = tool_out + "\n" + pnote
+                            if interactive:
+                                t_stream.write(_c(DIM, f"    {pnote}\n", t_color))
                     t_stream.flush()
                     key = _call_key(fn_name, fn_args) + "\x00" + str(hash(tool_out))
                     repeats[key] = repeats.get(key, 0) + 1
@@ -2180,12 +2415,36 @@ class AgentSession:
                                     pre_diff_shown = True
 
                         try:
-                            if outside:
+                            spec_cur = self.registry.get(fn_name) if self.registry is not None else None
+                            pre_hook_ok, pre_hook_msg = True, ""
+                            if self.hook_runner is not None and self.hook_runner.active:
+                                try:
+                                    parsed_pre = json.loads(fn_args) if isinstance(fn_args, str) and fn_args.strip() else (fn_args if isinstance(fn_args, dict) else {})
+                                except Exception:
+                                    parsed_pre = {}
+                                pre_hook_ok, pre_hook_msg = self.hook_runner.run_pre_tool(
+                                    fn_name,
+                                    parsed_pre if isinstance(parsed_pre, dict) else {},
+                                    self.cwd,
+                                )
+                            if self.plan_mode and (spec_cur is None or not spec_cur.read_only):
+                                tool_out = json.dumps(
+                                    {
+                                        "error": f"blocked: Plan Mode is active (read-only); {fn_name!r} is disabled. "
+                                                 "Present your plan and wait for the user to run /go or /plan off."
+                                    }
+                                )
+                            elif not pre_hook_ok:
+                                tool_out = json.dumps({"error": f"blocked by pre_tool hook: {pre_hook_msg}"}, ensure_ascii=False)
+                            elif outside:
                                 _maybe_show_pre_diff()
-                            if outside and not self._allowed_outside(fn_name, outside):
-                                tool_out = json.dumps({"error": f"not allowed: {', '.join(outside)} is outside the workspace "
-                                                                f"{self.cwd}. Change files inside it, or ask the user to run "
-                                                                "Collider with --allow-outside-workspace."})
+                                if not self._allowed_outside(fn_name, outside):
+                                    tool_out = json.dumps({"error": f"not allowed: {', '.join(outside)} is outside the workspace "
+                                                                    f"{self.cwd}. Change files inside it, or ask the user to run "
+                                                                    "Collider with --allow-outside-workspace."})
+                                else:
+                                    snap = self._snapshot_before_write(fn_name, fn_args)
+                                    tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
                             else:
                                 approval_reason = self._approval_reason(fn_name, fn_args)
                                 if approval_reason:
@@ -2270,7 +2529,12 @@ HELP_TEXT = (
     "  /think [on|off]     Show or hide the model's thinking (shown by default)\n"
     "  /diff [on|off]      Show or hide colored file edit diffs (shown by default)\n"
     "  /approval <mode>    Set approval mode (workspace, edits, ask)\n"
+    "  /plan [on|off|text] Toggle read-only Plan Mode (or plan a task immediately)\n"
+    "  /go [note]          Exit Plan Mode and execute the agreed plan\n"
+    "  /tasks [clear]      Show or clear the session's live task checklist\n"
     "  /undo               Revert file changes from the last turn\n"
+    "  /rewind [N]         Roll back conversation history & file changes by N turns\n"
+    "  /fork [name]        Branch this conversation into a new saved session\n"
     "  /review [ref]       Review current git diff (or diff against <ref>)\n"
     "  /commit             Draft a commit message from git diff and commit after confirmation\n"
     "  /ps                 List managed background processes\n"
@@ -2279,6 +2543,7 @@ HELP_TEXT = (
     "  /paste-image [text] Attach clipboard screenshot for vision models\n"
     "  /config [set k v]   View or save defaults to ~/.config/collider/config.json\n"
     "  /context            Show token usage, context window capacity, and KV cache stats\n"
+    "  /stats              Show cumulative session token, speed, and tool telemetry\n"
     "  /compact [focus]    Summarize older turns with the model to free context space\n"
     "  /save [name]        Save the current session (optionally with a name)\n"
     "  /resume <id|name>   Load a previously saved session\n"
@@ -2337,6 +2602,7 @@ def run_agent_session(
     show_diff: bool = True,
     raw_output: bool = False,
     theme: str = "default",
+    hook_runner: Optional[HookRunner] = None,
     bell_after_s: float = 15.0,
     max_steps: int = 50,
 ) -> int:
@@ -2360,6 +2626,7 @@ def run_agent_session(
         show_diff=show_diff,
         raw_output=raw_output,
         theme=theme,
+        hook_runner=hook_runner,
         max_steps=max_steps,
         context_window=ctx,
         session_id=(str(resumed_session["id"]) if resumed_session and resumed_session.get("id") else None),
@@ -2467,8 +2734,9 @@ def run_agent_session(
     def _status_footer() -> Tuple[str, str]:
         st = session.context_stats()
         ctx_part = f"ctx {int(round(st['percent_used']))}%" if st.get("percent_used") is not None else f"~{st['estimated_tokens']} tok"
+        plan_part = "[PLAN] · " if session.plan_mode else ""
         prof_part = f"{cur_profile} · " if cur_profile else ""
-        right = f"{ctx_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
+        right = f"{plan_part}{ctx_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
         return "/ commands · @ file · Ctrl-R history", right
 
     def _kill_provider(prefix: str) -> List[Tuple[str, str]]:
@@ -2576,6 +2844,8 @@ def run_agent_session(
             cmd_names = ", ".join(f"/{n}" for n in sorted(custom_cmds)[:6])
             extra_c = f" (+{len(custom_cmds) - 6} more)" if len(custom_cmds) > 6 else ""
             print(_c(DIM, f"  Custom commands: {cmd_names}{extra_c}", color))
+        if hook_runner is not None and hook_runner.active:
+            print(_c(DIM, f"  Hooks: {len(hook_runner.hooks)} active", color))
         if resumed_session:
             label = resumed_session.get("name") or resumed_session.get("id") or "saved"
             turns = sum(1 for m in session.messages if m.get("role") == "user")
@@ -2899,6 +3169,39 @@ def run_agent_session(
                     else:
                         print(f"Current approval mode: {session.approval} (usage: /approval {'|'.join(APPROVAL_CHOICES)})")
                     continue
+                if cmd == "/tasks":
+                    if len(parts) >= 2 and parts[1].lower() == "clear":
+                        session.tasks.clear()
+                        print(_c(GREEN, "✓ Task checklist cleared.", color))
+                    else:
+                        print("Session tasks:")
+                        print(session.format_tasks(color=color))
+                    continue
+                if cmd == "/rewind":
+                    n_rw = 1
+                    if len(parts) >= 2:
+                        try:
+                            n_rw = max(1, int(parts[1]))
+                        except ValueError:
+                            print("Usage: /rewind [N]  (e.g. /rewind 2)")
+                            continue
+                    rw = session.rewind(n_rw)
+                    if rw["rewound_turns"] == 0:
+                        print(_c(YELLOW, "Nothing to rewind in this session.", color))
+                    else:
+                        print(_c(GREEN, f"✓ Rewound {rw['rewound_turns']} turn(s) ({rw['remaining_turns']} remaining).", color))
+                        for item in rw["restored_files"]:
+                            print(f"  - {item}")
+                    continue
+                if cmd == "/fork":
+                    fname = text[len("/fork"):].strip() or None
+                    try:
+                        rec = session.fork(name=fname)
+                        label = f"{rec['name']} ({rec['id']})" if rec.get("name") else rec["id"]
+                        print(_c(GREEN, f"✓ Forked conversation to new session: {label}", color))
+                    except OSError as exc:
+                        print(_c(RED, f"✗ Could not fork session: {exc}", color))
+                    continue
                 if cmd == "/undo":
                     restored = session.undo_last()
                     if not restored:
@@ -2910,6 +3213,9 @@ def run_agent_session(
                     continue
                 if cmd == "/context":
                     print(session.format_context_status(color=color))
+                    continue
+                if cmd == "/stats":
+                    print(session.format_session_stats(color=color))
                     continue
                 if cmd == "/compact":
                     focus = text[len("/compact"):].strip() or None
@@ -3034,6 +3340,36 @@ def run_agent_session(
                         f"Review the following `{label_or_err}` carefully. Focus on bugs, edge cases, "
                         "security/safety issues, regressions, and concrete improvements (with file/line references):\n\n"
                         f"```diff\n{diff_txt}\n```"
+                    )
+                elif cmd == "/plan":
+                    plan_tail = text[len("/plan"):].strip()
+                    low = plan_tail.lower()
+                    if not plan_tail:
+                        session.plan_mode = not session.plan_mode
+                        state_s = "ON (read-only tools)" if session.plan_mode else "OFF (full tools)"
+                        print(_c(GREEN, f"✓ Plan Mode: {state_s}", color))
+                        continue
+                    if low in ("on", "1", "true", "yes"):
+                        session.plan_mode = True
+                        print(_c(GREEN, "✓ Plan Mode: ON (read-only tools)", color))
+                        continue
+                    if low in ("off", "0", "false", "no", "exit"):
+                        session.plan_mode = False
+                        print(_c(GREEN, "✓ Plan Mode: OFF (full tools)", color))
+                        continue
+                    session.plan_mode = True
+                    if interactive:
+                        print(_c(DIM, "  [Plan Mode: ON — read-only exploration]", color))
+                    text = plan_tail
+                elif cmd == "/go":
+                    session.plan_mode = False
+                    note_tail = text[len("/go"):].strip()
+                    if interactive:
+                        print(_c(GREEN, "✓ Plan Mode: OFF — executing plan.", color))
+                    text = (
+                        f"Plan approved. Execute the plan now. {note_tail}".strip()
+                        if note_tail
+                        else "Plan approved. Execute the plan step by step and verify your changes."
                     )
                 elif cmd == "/paste-image":
                     img_res, info_str = read_clipboard_image()
