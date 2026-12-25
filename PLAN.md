@@ -35,8 +35,10 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 |---|---|---|
 | **Phase 1** | Coding Tools, Diffs, Safety & Bug Fixes | `tools.py`, `agent.py`, `cli.py`, `client.py`, `mcp.py` |
 | **Phase 2** | Sessions, Config, Project Instructions & Smart Context | `config.py` *(new)*, `sessions.py` *(new)*, `agent.py`, `cli.py` |
-| **Phase 3** | Terminal & REPL UX | `markdown.py` *(new)*, `agent.py` |
+| **Phase 3** | Terminal & REPL UX | `prompt.py` *(new)*, `markdown.py` *(new)*, `agent.py` |
 | **Phase 4** | MCP Transport Expansion & Client Resilience | `mcp.py`, `client.py`, `agent.py` |
+| **Phase 5** | Live Prompt Power-Ups, Custom Commands & Multi-Backend Profiles | `prompt.py`, `config.py`, `agent.py`, `cli.py` |
+| **Phase 6** | Streaming Shell Output, Git Workflows & Session Export | `tools.py`, `agent.py`, `sessions.py` |
 
 ---
 
@@ -152,9 +154,58 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 
 ---
 
+### Phase 5 — Live Prompt Power-Ups, Custom Commands & Multi-Backend Profiles
+
+**Goal:** Make interactive navigation effortless (live session/model/profile pickers, `Ctrl-R`, word jumping, multiline editing, custom `/commands`) and let users switch seamlessly between Neutrino-2, Ollama, `llama-server`, and remote OpenAI-compatible servers mid-session.
+
+#### Deliverables
+1. **Live Dynamic Argument Pickers (`prompt.py`, `agent.py`)**
+   - `/resume <prefix>`: live dropdown populated from `list_sessions()` showing session ID/name, turn count, and first-message preview.
+   - `/model <prefix>`: live dropdown populated from the active server's `/v1/models` endpoint (cached briefly so typing stays instantaneous).
+   - `/profile <prefix>`: live dropdown populated from configured profiles in `config.json` / `.collider.json`.
+2. **Power-User Line Editing (`prompt.py`)**
+   - **`Ctrl-R`** reverse incremental history search across persistent prompt history (`~/.fermion/collider_history`), highlighting matches with `Enter` to accept or `Esc`/`Ctrl-G` to cancel.
+   - **`Ctrl-Left` / `Ctrl-Right`** (and `Alt-B` / `Alt-F`) word-by-word cursor navigation.
+   - **`Alt-Enter`** (or `Ctrl-J`) to insert a real editable newline directly inside the prompt buffer (with accurate multi-line wrapping & cursor navigation).
+3. **Custom Slash Commands / Prompt Templates (`config.py`, `prompt.py`, `agent.py`)**
+   - Auto-discover `.md` prompt templates from `~/.config/collider/commands/*.md` (user) and `.collider/commands/*.md` (project, overriding user).
+   - File stem becomes `/<name>` (e.g., `review.md` → `/review`), optional first-line description (`# ...` or frontmatter `description:`), optional `$ARGUMENTS` placeholder substitution.
+   - Surface custom commands directly inside the live `/` popup menu and `/help`.
+4. **Multi-Backend Named Profiles & Live Switching (`config.py`, `agent.py`, `cli.py`)**
+   - Support a `"profiles"` map in `config.json` / `.collider.json` (e.g., `neutrino`, `ollama`, `llama`, remote OpenAI-compatible endpoints) defining `base_url`, `model`, optional `api_key` (supporting `${ENV_VAR}`), `effort`, `temp`, `ctx`, `kv`.
+   - CLI `--profile <name>` flag to launch directly into a named profile.
+   - REPL `/profile [name]` (switches live `ColliderClient` target, updates `context_window` from `/health` or `/api/status`, resets cache, and prints active backend) and `/model [id]` (switches model ID on the active server or lists available models from `/v1/models`).
+
+#### Verification
+- Unit tests for dynamic completions (`/resume`, `/profile`, `/model`, custom commands), `Ctrl-R` history search matching, word-jump cursor math, multiline buffer layout, custom `.md` command discovery + `$ARGUMENTS` expansion, and `--profile` / `/profile` / `/model` switching against mocked servers.
+
+---
+
+### Phase 6 — Streaming Shell Output, Git Workflows & Session Export
+
+**Goal:** Add live visibility into long-running shell commands, built-in git-aware review/status ergonomics, turn completion notifications, and clean Markdown transcript exports.
+
+#### Deliverables
+1. **Live Rolling Shell Output Preview (`tools.py`, `agent.py`)**
+   - Pass an optional `on_output(line)` callback into `run_shell_command()` so interactive TTY sessions display a compact dimmed rolling tail (last 3–4 lines) under `⚙ terminal(...)` while a command runs, collapsing cleanly on exit.
+2. **Turn Completion Bell (`agent.py`, `config.py`)**
+   - Emit an optional terminal bell (`\a`) when an interactive turn exceeds a configurable duration threshold (e.g., `bell_after_s: 15`, toggleable via config or `--no-bell`).
+3. **Git-Aware Context & `/review` (`agent.py`)**
+   - Show current git branch and dirty file count in the interactive startup banner (fast non-blocking check, skipped outside git repos).
+   - Built-in `/review [ref]` command (unless overridden by a custom `.collider/commands/review.md`) that gathers `git diff` (staged or unstaged, bounded to a safe char cap) and asks the model for a concise, actionable code review.
+4. **Markdown Session Export (`sessions.py`, `agent.py`)**
+   - `/export [path.md]` command that writes the current session (metadata, turns, tool summaries, assistant answers) to a clean Markdown file.
+
+#### Verification
+- Unit tests for `run_shell_command` live output callbacks, git branch/dirty summary helper, `/review` diff capture & size capping, and `/export` Markdown generation.
+
+---
+
 ## 4. Progress Tracking
 
 - [x] **Phase 1:** Coding Tools, Diffs, Safety & Bug Fixes
 - [x] **Phase 2:** Sessions, Config, Project Instructions & Smart Context
 - [x] **Phase 3:** Terminal & REPL UX
 - [x] **Phase 4:** MCP Expansion & Client Reliability
+- [x] **Phase 5:** Live Prompt Power-Ups, Custom Commands & Multi-Backend Profiles
+- [ ] **Phase 6:** Streaming Shell Output, Git Workflows & Session Export

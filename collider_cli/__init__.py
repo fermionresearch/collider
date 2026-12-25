@@ -11,7 +11,7 @@ from .client import (
     parse_ctx_tokens,
     resolve_kv_alias,
 )
-from .config import load_config, load_project_instructions
+from .config import CustomCommand, load_config, load_custom_commands, load_profiles, load_project_instructions
 from .mcp import HTTPMCPServerBridge, MCPServerBridge, load_mcp_servers_from_config
 from .sessions import latest_session, list_sessions, load_session, save_session
 from .tools import ToolRegistry, ToolSpec, register_builtin_tools
@@ -22,6 +22,7 @@ __all__ = [
     "__version__",
     "AgentSession",
     "ColliderClient",
+    "CustomCommand",
     "HTTPMCPServerBridge",
     "KV_AUTO_COMPACT_MIN_CTX",
     "KV_PUBLIC_CHOICES",
@@ -33,7 +34,9 @@ __all__ = [
     "latest_session",
     "list_sessions",
     "load_config",
+    "load_custom_commands",
     "load_mcp_servers_from_config",
+    "load_profiles",
     "load_project_instructions",
     "load_session",
     "parse_ctx_tokens",

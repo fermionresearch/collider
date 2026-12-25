@@ -8,7 +8,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -30,6 +30,8 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/clear", "", "Reset conversation history"),
     SlashCommandSpec("/tools", "", "List registered built-in, custom, and MCP tools"),
     SlashCommandSpec("/effort", "<level>", "Set reasoning effort (none|low|medium|high|xhigh)", takes_arg=True),
+    SlashCommandSpec("/model", "[id]", "Switch model or list models from server", takes_arg=True),
+    SlashCommandSpec("/profile", "[name]", "Switch backend profile (Ollama, llama.cpp, Neutrino, etc.)", takes_arg=True),
     SlashCommandSpec("/think", "[on|off]", "Show or hide model thinking", takes_arg=False),
     SlashCommandSpec("/diff", "[on|off]", "Show or hide colored file edit diffs", takes_arg=False),
     SlashCommandSpec("/approval", "<mode>", "Set approval mode (workspace|edits|ask)", takes_arg=True),
@@ -125,7 +127,14 @@ def _workspace_candidates(cwd: str, prefix: str, limit: int = 24) -> List[Comple
     return out
 
 
-def get_completions(line: str, cursor: int, cwd: str) -> Tuple[str, List[CompletionItem]]:
+def get_completions(
+    line: str,
+    cursor: int,
+    cwd: str,
+    *,
+    custom_commands: Optional[Sequence[SlashCommandSpec]] = None,
+    arg_providers: Optional[Dict[str, Callable[[str], List[Tuple[str, str]]]]] = None,
+) -> Tuple[str, List[CompletionItem]]:
     """Return `(kind, items)` for the current input line & cursor position.
 
     `kind` is `"slash"`, `"arg"`, `"file"`, or `""` when no popup should be shown.
@@ -139,8 +148,14 @@ def get_completions(line: str, cursor: int, cwd: str) -> Tuple[str, List[Complet
         if " " not in before:
             needle = before.lower()
             items: List[CompletionItem] = []
-            for spec in SLASH_COMMANDS:
-                if spec.name.startswith(needle):
+            seen_cmds: set[str] = set()
+            all_specs = list(SLASH_COMMANDS) + list(custom_commands or [])
+            for spec in all_specs:
+                key = spec.name.lower()
+                if key in seen_cmds:
+                    continue
+                seen_cmds.add(key)
+                if key.startswith(needle):
                     lbl = f"{spec.name} {spec.args}".strip()
                     ins = spec.name + (" " if spec.takes_arg else "")
                     items.append(
@@ -158,8 +173,8 @@ def get_completions(line: str, cursor: int, cwd: str) -> Tuple[str, List[Complet
         parts = before.split(" ", 1)
         cmd = parts[0].lower()
         arg_prefix = parts[1]
+        arg_start = len(parts[0]) + 1
         if cmd in _SUBCOMMAND_ARGS and " " not in arg_prefix:
-            arg_start = len(parts[0]) + 1
             choices = _SUBCOMMAND_ARGS[cmd]
             items = [
                 CompletionItem(
@@ -172,6 +187,23 @@ def get_completions(line: str, cursor: int, cwd: str) -> Tuple[str, List[Complet
                 )
                 for ch in choices
                 if ch.startswith(arg_prefix.lower())
+            ]
+            return ("arg", items) if items else ("", [])
+        if arg_providers and cmd in arg_providers and " " not in arg_prefix:
+            try:
+                provided = arg_providers[cmd](arg_prefix)
+            except Exception:
+                provided = []
+            items = [
+                CompletionItem(
+                    insert=val,
+                    label=f"{cmd} {val}",
+                    description=desc,
+                    replace_start=arg_start,
+                    replace_end=cursor,
+                    submit_on_enter=True,
+                )
+                for val, desc in provided
             ]
             return ("arg", items) if items else ("", [])
         return "", []
@@ -198,22 +230,30 @@ def get_completions(line: str, cursor: int, cwd: str) -> Tuple[str, List[Complet
     return "", []
 
 
-def install_readline_completer(rl_mod, cwd_fn) -> None:
+def install_readline_completer(
+    rl_mod,
+    cwd_fn,
+    *,
+    custom_commands_fn: Optional[Callable[[], Sequence[SlashCommandSpec]]] = None,
+    arg_providers: Optional[Dict[str, Callable[[str], List[Tuple[str, str]]]]] = None,
+) -> None:
     """Attach a tab completer for `/` commands and `@file` mentions onto stdlib `readline`."""
 
     def _completer(text: str, state: int) -> Optional[str]:
         try:
             buf = rl_mod.get_line_buffer()
             end_idx = rl_mod.get_endidx()
-            kind, items = get_completions(buf, end_idx, cwd_fn())
+            custom = custom_commands_fn() if custom_commands_fn else None
+            _kind, items = get_completions(
+                buf,
+                end_idx,
+                cwd_fn(),
+                custom_commands=custom,
+                arg_providers=arg_providers,
+            )
             if not items:
                 return None
-            if kind == "slash":
-                matches = [it.insert for it in items]
-            elif kind == "arg":
-                matches = [it.insert for it in items]
-            else:
-                matches = [it.insert for it in items]
+            matches = [it.insert for it in items]
             return matches[state] if state < len(matches) else None
         except Exception:
             return None
@@ -235,11 +275,45 @@ def _char_width(ch: str) -> int:
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
+def _word_left_pos(buf: str, cursor: int) -> int:
+    """Move cursor left to the start of the previous word."""
+    i = max(0, min(cursor, len(buf)))
+    while i > 0 and buf[i - 1].isspace():
+        i -= 1
+    while i > 0 and not buf[i - 1].isspace():
+        i -= 1
+    return i
+
+
+def _word_right_pos(buf: str, cursor: int) -> int:
+    """Move cursor right to the end of the next word."""
+    n = len(buf)
+    i = max(0, min(cursor, n))
+    while i < n and buf[i].isspace():
+        i += 1
+    while i < n and not buf[i].isspace():
+        i += 1
+    return i
+
+
+def _search_history(history: Sequence[str], query: str, *, skip: int = 0) -> Optional[Tuple[int, str]]:
+    """Reverse case-insensitive substring search through `history`, skipping `skip` newest matches."""
+    q = (query or "").lower()
+    seen = 0
+    for idx in range(len(history) - 1, -1, -1):
+        entry = history[idx]
+        if not q or q in entry.lower():
+            if seen == skip:
+                return idx, entry
+            seen += 1
+    return None
+
+
 def _layout_input(prompt_vis_len: int, buf: str, cursor: int, width: int) -> Tuple[List[str], int, int, int]:
     """Split `buf` into terminal-width visual rows and compute `(rows, end_row, cursor_row, cursor_col)`.
 
-    Explicitly starting a new row whenever column reaches `width` avoids VT100 deferred-wrap
-    ambiguity across terminal emulators when redrawing wrapped prompts.
+    Handles explicit newlines (`\\n`) as well as automatic wrapping. Explicitly starting a new row
+    whenever column reaches `width` avoids VT100 deferred-wrap ambiguity across terminal emulators.
     """
     w = max(8, int(width))
     rows: List[str] = [""]
@@ -250,6 +324,13 @@ def _layout_input(prompt_vis_len: int, buf: str, cursor: int, width: int) -> Tup
     cursor_clamped = max(0, min(cursor, len(buf)))
 
     for idx, ch in enumerate(buf):
+        if ch == "\n":
+            if idx == cursor_clamped:
+                cursor_row, cursor_col = row, col
+            rows.append("")
+            row += 1
+            col = 0
+            continue
         cw = _char_width(ch)
         if col + cw > w and col > 0:
             rows.append("")
@@ -293,10 +374,14 @@ class InteractivePrompt:
         cwd_fn,
         history_path: Optional[Path] = None,
         color: bool = True,
+        custom_commands_fn: Optional[Callable[[], Sequence[SlashCommandSpec]]] = None,
+        arg_providers: Optional[Dict[str, Callable[[str], List[Tuple[str, str]]]]] = None,
     ):
         self.cwd_fn = cwd_fn
         self.history_path = history_path
         self.color = color
+        self.custom_commands_fn = custom_commands_fn
+        self.arg_providers = arg_providers or {}
         self.history: List[str] = []
         self._load_history()
 
@@ -345,9 +430,15 @@ class InteractivePrompt:
             nxt = self._read_byte_timeout(fd, 0.03)
             if not nxt:
                 return "ESC"
+            if nxt in (b"\r", b"\n"):
+                return "ALT_ENTER"
+            if nxt in (b"b", b"B"):
+                return "WORD_LEFT"
+            if nxt in (b"f", b"F"):
+                return "WORD_RIGHT"
             if nxt in (b"[", b"O"):
                 seq = bytearray(nxt)
-                while len(seq) < 8:
+                while len(seq) < 10:
                     b2 = self._read_byte_timeout(fd, 0.02)
                     if not b2:
                         break
@@ -360,6 +451,8 @@ class InteractivePrompt:
                     "[B": "DOWN", "OB": "DOWN",
                     "[C": "RIGHT", "OC": "RIGHT",
                     "[D": "LEFT", "OD": "LEFT",
+                    "[1;5C": "WORD_RIGHT", "[5C": "WORD_RIGHT", "[1;3C": "WORD_RIGHT", "[1;9C": "WORD_RIGHT",
+                    "[1;5D": "WORD_LEFT", "[5D": "WORD_LEFT", "[1;3D": "WORD_LEFT", "[1;9D": "WORD_LEFT",
                     "[H": "HOME", "OH": "HOME", "[1~": "HOME",
                     "[F": "END", "OF": "END", "[4~": "END",
                     "[3~": "DELETE",
@@ -410,6 +503,11 @@ class InteractivePrompt:
         sel_idx = 0
         rendered_popup_lines = 0
         prev_cursor_row = 0
+        search_mode = False
+        search_query = ""
+        search_skip = 0
+        search_saved_buf = ""
+        search_saved_cursor = 0
         prompt_prefix = f"{self._c(BOLD, prompt_symbol)} "
         prompt_vis_len = sum(_char_width(c) for c in prompt_symbol) + 1
 
@@ -425,16 +523,44 @@ class InteractivePrompt:
         def render() -> Tuple[str, List[CompletionItem]]:
             nonlocal sel_idx, rendered_popup_lines, prev_cursor_row
             width = self._term_width()
-            kind, items = ("", []) if popup_dismissed else get_completions(buf, cursor, self.cwd_fn())
+            if prev_cursor_row > 0:
+                out.write(f"\033[{prev_cursor_row}A")
+            out.write("\r\033[J")
+
+            if search_mode:
+                hit = _search_history(self.history, search_query, skip=search_skip)
+                matched_text = hit[1] if hit is not None else "(no match)"
+                s_prefix = f"(reverse-i-search)'{search_query}': "
+                display_line = s_prefix + matched_text
+                if len(display_line) > width - 1:
+                    display_line = display_line[: max(10, width - 4)] + "..."
+                hint_line = self._c(DIM, "  Ctrl-R older match · Enter/Tab accept · Esc cancel"[: width - 1])
+                out.write(self._c(CYAN if self.color else "", s_prefix) + matched_text[: max(0, width - len(s_prefix) - 1)])
+                out.write("\r\n\033[2K" + hint_line)
+                out.write("\033[1A")
+                col = min(width - 1, len(s_prefix) - 3)  # cursor inside `'query'`
+                out.write(f"\r\033[{col}C" if col > 0 else "\r")
+                rendered_popup_lines = 1
+                prev_cursor_row = 0
+                out.flush()
+                return "", []
+
+            custom_cmds = self.custom_commands_fn() if self.custom_commands_fn else None
+            kind, items = (
+                ("", [])
+                if popup_dismissed
+                else get_completions(
+                    buf,
+                    cursor,
+                    self.cwd_fn(),
+                    custom_commands=custom_cmds,
+                    arg_providers=self.arg_providers,
+                )
+            )
             if items:
                 sel_idx = max(0, min(sel_idx, len(items) - 1))
             else:
                 sel_idx = 0
-
-            # Return to row 0 of the prompt and clear previous wrapped rows + popup
-            if prev_cursor_row > 0:
-                out.write(f"\033[{prev_cursor_row}A")
-            out.write("\r\033[J")
 
             rows, end_row, cursor_row, cursor_col = _layout_input(prompt_vis_len, buf, cursor, width)
             out.write(prompt_prefix + "\r\n".join(rows))
@@ -510,6 +636,63 @@ class InteractivePrompt:
                     if cursor < len(buf):
                         buf = buf[:cursor] + buf[cursor + 1 :]
                         popup_dismissed = False
+                    continue
+
+                if key == "\x12":  # Ctrl-R: reverse incremental history search
+                    if not search_mode:
+                        search_mode = True
+                        search_query = ""
+                        search_skip = 0
+                        search_saved_buf = buf
+                        search_saved_cursor = cursor
+                    else:
+                        if _search_history(self.history, search_query, skip=search_skip + 1) is not None:
+                            search_skip += 1
+                        else:
+                            search_skip = 0
+                    continue
+
+                if search_mode:
+                    if key in ("ESC", "\x07"):  # Esc / Ctrl-G cancels search
+                        search_mode = False
+                        buf = search_saved_buf
+                        cursor = search_saved_cursor
+                        continue
+                    if key in ("\r", "\n", "\t", "LEFT", "RIGHT"):
+                        hit = _search_history(self.history, search_query, skip=search_skip)
+                        search_mode = False
+                        if hit is not None:
+                            buf = hit[1]
+                            cursor = len(buf)
+                            popup_dismissed = True
+                        else:
+                            buf = search_saved_buf
+                            cursor = search_saved_cursor
+                        continue
+                    if key in ("\x7f", "\x08"):
+                        if search_query:
+                            search_query = search_query[:-1]
+                            search_skip = 0
+                        continue
+                    if len(key) == 1 and ord(key) >= 32:
+                        search_query += key
+                        search_skip = 0
+                        continue
+                    continue
+
+                if key == "ALT_ENTER":
+                    buf = buf[:cursor] + "\n" + buf[cursor:]
+                    cursor += 1
+                    popup_dismissed = False
+                    sel_idx = 0
+                    continue
+
+                if key == "WORD_LEFT":
+                    cursor = _word_left_pos(buf, cursor)
+                    continue
+
+                if key == "WORD_RIGHT":
+                    cursor = _word_right_pos(buf, cursor)
                     continue
 
                 if key == "ESC":

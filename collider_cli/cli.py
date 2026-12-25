@@ -26,7 +26,7 @@ from .client import (
     kv_display_label,
     local_cache_label,
 )
-from .config import load_config, load_project_instructions
+from .config import load_config, load_custom_commands, load_profiles, load_project_instructions
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .sessions import latest_session, load_session
 from .tools import ToolRegistry, register_builtin_tools
@@ -164,6 +164,12 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         default=None,
         metavar="SESSION",
         help="Resume a saved session by ID, prefix, or name",
+    )
+    p.add_argument(
+        "--profile",
+        default=None,
+        metavar="NAME",
+        help="Use a named backend profile from ~/.config/collider/config.json or .collider.json",
     )
     p.add_argument(
         "--no-config",
@@ -420,8 +426,20 @@ def _apply_config(
 ) -> None:
     """Apply user/project config values with precedence: CLI > env > project config > user config > defaults."""
     if getattr(args, "no_config", False):
+        if getattr(args, "profile", None):
+            raise RuntimeError(f"Cannot use --profile {args.profile!r} together with --no-config.")
         return
     cfg = load_config(cwd or os.getcwd())
+    selected_profile = getattr(args, "profile", None) or cfg.get("default_profile")
+    profs = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
+    if selected_profile:
+        if selected_profile not in profs:
+            avail = ", ".join(sorted(profs)) or "none"
+            raise RuntimeError(f"Unknown profile {selected_profile!r}. Available profiles: {avail}")
+        merged_cfg = dict(cfg)
+        merged_cfg.update(profs[selected_profile])
+        cfg = merged_cfg
+        args.profile = selected_profile
     if not cfg:
         return
     explicit = _explicit_cli_dests(parser, raw, str(args.cmd or ""))
@@ -508,6 +526,9 @@ def _cmd_run(args) -> int:
         if args.system is None and not getattr(args, "no_project_instructions", False):
             proj_text, proj_sources = load_project_instructions(os.getcwd())
 
+        profiles = {} if getattr(args, "no_config", False) else load_profiles(os.getcwd())
+        custom_cmds = load_custom_commands(os.getcwd())
+
         reg, bridges = _build_registry(
             no_tools=bool(args.no_tools),
             all_tools=bool(args.all_tools),
@@ -536,6 +557,9 @@ def _cmd_run(args) -> int:
             project_instructions=proj_text or None,
             instruction_sources=proj_sources or None,
             resumed_session=resumed,
+            profiles=profiles,
+            active_profile=getattr(args, "profile", None),
+            custom_commands=custom_cmds,
             autosave=(prompt_text is None),
             allow_outside_workspace=bool(getattr(args, "allow_outside_workspace", False)),
             approval=str(getattr(args, "approval", "workspace") or "workspace"),
@@ -588,7 +612,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "doctor":
             return _cmd_doctor(args)
         if args.cmd in ("cli", "agent", "chat"):
-            _apply_config(parser, raw, args)
+            try:
+                _apply_config(parser, raw, args)
+            except RuntimeError as exc:
+                print(f"✗ {exc}", file=sys.stderr)
+                return 1
             return _cmd_run(args)
     except KeyboardInterrupt:
         print(file=sys.stderr)

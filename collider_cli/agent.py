@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .client import ColliderClient
+from .config import CustomCommand
 from .markdown import MarkdownStreamer
-from .prompt import InteractivePrompt, install_readline_completer, supports_live_prompt
+from .prompt import InteractivePrompt, SlashCommandSpec, install_readline_completer, supports_live_prompt
 from .sessions import history_file, list_sessions, load_session, save_session
 from .tools import ToolRegistry, _looks_binary
 
@@ -1043,6 +1044,67 @@ class AgentSession:
         self.session_created_at = None
         self.client.reset_cache()
 
+    def switch_model(self, model_id: str) -> str:
+        """Switch the requested model ID on the active server."""
+        clean = (model_id or "").strip()
+        if not clean:
+            raise ValueError("Model ID must not be empty.")
+        self.client.model = clean
+        self._last_prompt_tokens = 0
+        self._last_prompt_chars = 0
+        self._last_cached_tokens = 0
+        return clean
+
+    def switch_profile(self, name: str, profile: Dict[str, Any]) -> Dict[str, Any]:
+        """Switch the active backend client and optional session parameters to a named profile."""
+        new_base = str(profile.get("base_url") or self.client.base_url)
+        new_key = str(profile.get("api_key") or self.client.api_key)
+        new_model = str(profile.get("model") or self.client.model)
+        old_client = self.client
+        new_client = ColliderClient(
+            base_url=new_base,
+            api_key=new_key,
+            model=new_model,
+            timeout=old_client.timeout,
+            max_retries=old_client.max_retries,
+            retry_backoff_s=old_client.retry_backoff_s,
+        )
+        self.client = new_client
+        if old_client is not new_client:
+            old_client.close()
+        if "effort" in profile:
+            eff = normalize_effort(str(profile["effort"]))
+            if eff:
+                self.effort = eff
+        if "temp" in profile and isinstance(profile["temp"], (int, float)):
+            self.temperature = float(profile["temp"])
+        if "max_tokens" in profile and isinstance(profile["max_tokens"], int) and profile["max_tokens"] > 0:
+            self.max_tokens = int(profile["max_tokens"])
+        if "max_steps" in profile and isinstance(profile["max_steps"], int) and profile["max_steps"] > 0:
+            self.max_steps = int(profile["max_steps"])
+        if "approval" in profile and profile["approval"] in APPROVAL_CHOICES:
+            self.approval = str(profile["approval"])
+        if "show_thinking" in profile and isinstance(profile["show_thinking"], bool):
+            self.show_thinking = profile["show_thinking"]
+        if "show_diff" in profile and isinstance(profile["show_diff"], bool):
+            self.show_diff = profile["show_diff"]
+        if "raw_output" in profile and isinstance(profile["raw_output"], bool):
+            self.raw_output = profile["raw_output"]
+        if "allow_outside_workspace" in profile and isinstance(profile["allow_outside_workspace"], bool):
+            self.allow_outside = profile["allow_outside_workspace"]
+
+        self._last_prompt_tokens = 0
+        self._last_prompt_chars = 0
+        self._last_cached_tokens = 0
+        st = new_client.status(timeout=2.0)
+        try:
+            ctx = int((st or {}).get("max_seq") or (st or {}).get("context_window") or 0) or None
+        except (TypeError, ValueError):
+            ctx = None
+        if ctx:
+            self.context_window = ctx
+        return {"profile": name, "base_url": new_client.base_url, "model": new_client.model, "status": st}
+
     def save(self, name: Optional[str] = None) -> Dict[str, Any]:
         """Persist current session history to disk and update session metadata."""
         use_name = name.strip() if isinstance(name, str) and name.strip() else self.session_name
@@ -1754,6 +1816,8 @@ HELP_TEXT = (
     "  /clear              Reset conversation history\n"
     "  /tools              List registered built-in, custom, and MCP tools\n"
     "  /effort <level>     Set reasoning effort (none, low, medium, high, xhigh)\n"
+    "  /model [id]         Switch model ID or list models from the active server\n"
+    "  /profile [name]     Switch backend profile (Ollama, llama.cpp, Neutrino, etc.)\n"
     "  /think [on|off]     Show or hide the model's thinking (shown by default)\n"
     "  /diff [on|off]      Show or hide colored file edit diffs (shown by default)\n"
     "  /approval <mode>    Set approval mode (workspace, edits, ask)\n"
@@ -1805,6 +1869,9 @@ def run_agent_session(
     project_instructions: Optional[str] = None,
     instruction_sources: Optional[List[str]] = None,
     resumed_session: Optional[Dict[str, Any]] = None,
+    profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+    active_profile: Optional[str] = None,
+    custom_commands: Optional[Dict[str, CustomCommand]] = None,
     autosave: bool = False,
     interactive: Optional[bool] = None,
     input_fn=None,
@@ -1872,6 +1939,69 @@ def run_agent_session(
             print(f"{_c(RED, '✗', _use_color(sys.stderr))} {exc}", file=sys.stderr)
             return 1
 
+    profs = dict(profiles or {})
+    cur_profile = active_profile
+    custom_cmds = dict(custom_commands or {})
+    model_cache: Dict[str, Any] = {"base_url": "", "ts": 0.0, "ids": []}
+
+    def _custom_specs() -> List[SlashCommandSpec]:
+        return [
+            SlashCommandSpec(
+                name=f"/{c.name}",
+                args="[args]" if "$ARGUMENTS" in c.template else "",
+                description=f"[{c.source}] {c.description}",
+                takes_arg=("$ARGUMENTS" in c.template),
+            )
+            for c in sorted(custom_cmds.values(), key=lambda x: x.name)
+        ]
+
+    def _resume_provider(prefix: str) -> List[Tuple[str, str]]:
+        rows = list_sessions(cwd=session.cwd, limit=15)
+        if not rows:
+            rows = list_sessions(cwd=None, limit=15)
+        p_low = prefix.lower()
+        out_items: List[Tuple[str, str]] = []
+        for r in rows:
+            ref = str(r.get("name") or r["id"])
+            if p_low and p_low not in ref.lower() and p_low not in str(r["id"]).lower():
+                continue
+            desc = f"{r['turns']} turns · {r['preview']}"
+            out_items.append((ref, desc))
+        return out_items
+
+    def _profile_provider(prefix: str) -> List[Tuple[str, str]]:
+        p_low = prefix.lower()
+        out_items: List[Tuple[str, str]] = []
+        for pname in sorted(profs):
+            if p_low and not pname.lower().startswith(p_low):
+                continue
+            pcfg = profs[pname]
+            tag = " (active)" if pname == cur_profile else ""
+            desc = f"{pcfg.get('model', 'default')} @ {pcfg.get('base_url', 'default')}{tag}"
+            out_items.append((pname, desc))
+        return out_items
+
+    def _model_provider(prefix: str) -> List[Tuple[str, str]]:
+        now = time.monotonic()
+        if model_cache["base_url"] != session.client.base_url or (now - model_cache["ts"]) > 15.0:
+            raw_models = session.client.list_models(timeout=1.0) or []
+            ids = [str(m["id"]) for m in raw_models if isinstance(m, dict) and m.get("id")]
+            if session.client.model and session.client.model not in ids:
+                ids.insert(0, session.client.model)
+            model_cache.update(base_url=session.client.base_url, ts=now, ids=ids)
+        p_low = prefix.lower()
+        return [
+            (mid, "active" if mid == session.client.model else "")
+            for mid in model_cache["ids"]
+            if not p_low or p_low in mid.lower()
+        ]
+
+    arg_providers = {
+        "/resume": _resume_provider,
+        "/profile": _profile_provider,
+        "/model": _model_provider,
+    }
+
     rl_mod = None
     rl_hist_path = None
     live_prompt: Optional[InteractivePrompt] = None
@@ -1882,6 +2012,8 @@ def run_agent_session(
                     cwd_fn=lambda: session.cwd,
                     history_path=history_file(),
                     color=color,
+                    custom_commands_fn=_custom_specs,
+                    arg_providers=arg_providers,
                 )
             else:
                 try:
@@ -1892,7 +2024,12 @@ def run_agent_session(
                     rl_hist_path = history_file()
                     if rl_hist_path.is_file():
                         rl_mod.read_history_file(str(rl_hist_path))
-                    install_readline_completer(rl_mod, lambda: session.cwd)
+                    install_readline_completer(
+                        rl_mod,
+                        lambda: session.cwd,
+                        custom_commands_fn=_custom_specs,
+                        arg_providers=arg_providers,
+                    )
                 except Exception:
                     rl_mod = None
                     rl_hist_path = None
@@ -1914,9 +2051,14 @@ def run_agent_session(
             f"{_c(CYAN, '⚡', color)} {_c(BOLD, 'Fermion Collider', color)} · "
             f"{_c(GREEN, client.model, color)} {_c(DIM, f'({client.base_url})', color)}"
         )
-        print(_c(DIM, f"  {kv_lbl} · {tool_note} · effort={session.effort} · approval={session.approval}", color))
+        prof_note = f" · profile={cur_profile}" if cur_profile else ""
+        print(_c(DIM, f"  {kv_lbl} · {tool_note} · effort={session.effort} · approval={session.approval}{prof_note}", color))
         if instruction_sources:
             print(_c(DIM, f"  Instructions: {', '.join(instruction_sources)}", color))
+        if custom_cmds:
+            cmd_names = ", ".join(f"/{n}" for n in sorted(custom_cmds)[:6])
+            extra_c = f" (+{len(custom_cmds) - 6} more)" if len(custom_cmds) > 6 else ""
+            print(_c(DIM, f"  Custom commands: {cmd_names}{extra_c}", color))
         if resumed_session:
             label = resumed_session.get("name") or resumed_session.get("id") or "saved"
             turns = sum(1 for m in session.messages if m.get("role") == "user")
@@ -1977,6 +2119,10 @@ def run_agent_session(
                     return 0
                 if cmd in ("/", "/help"):
                     print(HELP_TEXT)
+                    if custom_cmds:
+                        print("\nCustom commands:")
+                        for c in sorted(custom_cmds.values(), key=lambda x: x.name):
+                            print(f"  /{c.name:18s} [{c.source}] {c.description}")
                     continue
                 if cmd == "/clear":
                     session.reset()
@@ -1996,6 +2142,53 @@ def run_agent_session(
                         print(_c(GREEN, f"✓ Reasoning effort set to {session.effort}.", color))
                     else:
                         print(f"Current effort: {session.effort} (usage: /effort none|low|medium|high|xhigh)")
+                    continue
+                if cmd == "/model":
+                    target_model = text[len("/model"):].strip()
+                    if target_model:
+                        session.switch_model(target_model)
+                        model_cache["ts"] = 0.0
+                        print(_c(GREEN, f"✓ Model set to {session.client.model} ({session.client.base_url}).", color))
+                    else:
+                        print(f"Current model: {session.client.model} ({session.client.base_url})")
+                        models = session.client.list_models(timeout=2.0) or []
+                        ids = [str(m["id"]) for m in models if isinstance(m, dict) and m.get("id")]
+                        if ids:
+                            print("Available models:")
+                            for mid in ids:
+                                mark = "*" if mid == session.client.model else " "
+                                print(f"  {mark} {mid}")
+                        else:
+                            print("  (usage: /model <model-id>)")
+                    continue
+                if cmd == "/profile":
+                    target_prof = text[len("/profile"):].strip()
+                    if not target_prof:
+                        if not profs:
+                            print("No profiles configured. Add a \"profiles\" object in ~/.config/collider/config.json, e.g.:")
+                            print('  "profiles": { "ollama": { "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5-coder:14b", "no_autostart": true } }')
+                        else:
+                            print(f"Configured profiles (active: {cur_profile or 'default'}):")
+                            for pname in sorted(profs):
+                                pcfg = profs[pname]
+                                mark = "*" if pname == cur_profile else " "
+                                print(f"  {mark} {pname:16s} {pcfg.get('model', 'default')} @ {pcfg.get('base_url', 'default')}")
+                        continue
+                    if target_prof not in profs:
+                        avail = ", ".join(sorted(profs)) or "none"
+                        print(_c(RED, f"✗ Unknown profile {target_prof!r}. Available: {avail}", color))
+                        continue
+                    info = session.switch_profile(target_prof, profs[target_prof])
+                    cur_profile = target_prof
+                    model_cache["ts"] = 0.0
+                    live_note = "reachable" if info.get("status") else "not responding yet"
+                    print(
+                        _c(
+                            GREEN,
+                            f"✓ Switched to profile {target_prof}: {info['model']} @ {info['base_url']} ({live_note}).",
+                            color,
+                        )
+                    )
                     continue
                 if cmd == "/think":
                     session.show_thinking = (
@@ -2090,11 +2283,19 @@ def run_agent_session(
                         print()
                     continue
                 if cmd == "/status":
-                    st = client.status(timeout=2.0)
+                    st = session.client.status(timeout=2.0)
                     print(json.dumps(st, indent=2) if st else "  Server unavailable.")
                     continue
-                print(_c(YELLOW, f"Unknown command: {cmd} (try /help)", color))
-                continue
+                custom_key = cmd[1:]
+                if custom_key in custom_cmds:
+                    cobj = custom_cmds[custom_key]
+                    arg_tail = text[len(parts[0]):].strip()
+                    text = cobj.render(arg_tail)
+                    if interactive:
+                        print(_c(DIM, f"  [template /{cobj.name} ({cobj.source})]", color))
+                else:
+                    print(_c(YELLOW, f"Unknown command: {cmd} (try /help)", color))
+                    continue
 
             try:
                 session.run_turn(text, interactive=interactive)

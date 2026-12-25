@@ -44,6 +44,9 @@ collider --all-tools --approval edits
 collider --continue
 collider --resume my-session
 
+# Launch directly into a configured backend profile (Ollama, llama.cpp, remote API, etc.)
+collider --profile ollama
+
 # Context length and cache mode for the server Collider starts
 collider --kv auto --ctx 32k          # Fermion-KV (Balanced), default
 collider --kv compact --ctx 131k      # Fermion-KV (Compact), lowest memory at 131K
@@ -51,9 +54,9 @@ collider --kv fp16                    # FP16 (Standard) cache
 ```
 
 In an interactive session:
-- Type **`/`** for a live filterable slash-command popup (`↑`/`↓`, `Tab`, `Enter`, `Esc`), including `/context`, `/compact`, `/save`, `/resume`, `/sessions`, `/undo`, `/diff`, `/approval`, `/effort`, `/think`, `/tools`, `/clear`, `/status`, `/exit`.
+- Type **`/`** for a live filterable slash-command popup (`↑`/`↓`, `Tab`, `Enter`, `Esc`), including `/context`, `/compact`, `/save`, `/resume` (with live session picker), `/sessions`, `/profile` (live profile picker), `/model` (live `/v1/models` picker), `/undo`, `/diff`, `/approval`, `/effort`, `/think`, `/tools`, `/clear`, `/status`, `/exit`, plus any custom `.md` commands.
 - Type **`@`** for a live workspace file picker and inline `@path` or `@path:10-40` context attachments.
-- Use `"""..."""` or trailing `\` (or paste directly) for multiline prompts. Output renders streaming ANSI Markdown (`--raw` disables it) with a live prefill spinner.
+- Power-user line editing: **`Ctrl-R`** reverse history search, **`Ctrl-Left` / `Ctrl-Right`** (or `Alt-B`/`Alt-F`) word jumping, **`Alt-Enter`** for editable in-prompt newlines, plus `"""..."""`, trailing `\`, and paste detection. Output renders streaming ANSI Markdown (`--raw` disables it) with a live prefill spinner.
 - Ctrl-C stops the current answer or tool and returns to the prompt. Ctrl-C twice, Ctrl-D or `/exit` quits.
 
 One-shot mode exits with 0 when the task finished, 1 on an error (no server, a bad `--tool-module`), and 130 on Ctrl-C.
@@ -70,14 +73,19 @@ One-shot mode exits with 0 when the task finished, 1 on an error (no server, a b
 
 ## Configuration, Project Instructions & Sessions
 
-- **Config files:** User defaults load from `~/.config/collider/config.json` (respecting `XDG_CONFIG_HOME` / `COLLIDER_CONFIG`), with optional per-repo overrides in `.collider.json`. Precedence: `CLI flags > env vars > .collider.json > config.json > defaults` (`--no-config` disables). Example:
+- **Config files & multi-backend profiles:** User defaults load from `~/.config/collider/config.json` (respecting `XDG_CONFIG_HOME` / `COLLIDER_CONFIG`), with optional per-repo overrides in `.collider.json`. Precedence: `CLI flags > env vars > selected profile > .collider.json > config.json > defaults` (`--no-config` disables). Define named `"profiles"` (supporting `${ENV_VAR}` in `api_key`) to switch between Neutrino-2, Ollama, `llama-server`, or remote endpoints via `--profile <name>` or live `/profile <name>` + `/model <id>`:
   ```json
   {
     "all_tools": true,
     "approval": "edits",
-    "effort": "medium"
+    "profiles": {
+      "neutrino": { "base_url": "http://127.0.0.1:8000/v1", "model": "neutrino-2", "effort": "medium" },
+      "ollama":   { "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5-coder:14b", "effort": "none", "no_autostart": true },
+      "llama":    { "base_url": "http://127.0.0.1:8080/v1", "model": "local", "effort": "none", "no_autostart": true }
+    }
   }
   ```
+- **Custom slash commands:** Drop `.md` prompt templates into `~/.config/collider/commands/` (user) or `.collider/commands/` (project) to register `/<filename>` directly in the live `/` popup (supports optional frontmatter `description:` and `$ARGUMENTS` substitution).
 - **Project instructions:** Automatically loads `COLLIDER.md`, `AGENTS.md`, or `CLAUDE.md` from the git repo root and current directory (capped at 12 KB, placed before the working directory to keep KV prefix caching hot; `--no-project-instructions` opts out).
 - **Sessions & history:** Interactive sessions auto-save under `~/.fermion/sessions/` and prompt history persists in `~/.fermion/collider_history`. Use `/save [name]`, `/resume <id|name>`, `/sessions [all]`, or CLI `--continue` / `--resume <session>`.
 - **Context management:** `/context` displays token usage, context-window fill bar, and KV cache hit rate. `/compact [focus]` summarizes older turns via the model while keeping recent turns intact (falling back to heuristic trimming if unavailable).

@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 PROJECT_INSTRUCTION_FILES = ("COLLIDER.md", "AGENTS.md", "CLAUDE.md")
 DEFAULT_MAX_INSTRUCTION_BYTES = 12 * 1024
+_ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SAFE_CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 
 KNOWN_CONFIG_KEYS = frozenset(
     {
@@ -32,8 +36,55 @@ KNOWN_CONFIG_KEYS = frozenset(
         "tool_modules",
         "mcp_config",
         "project_instructions",
+        "profiles",
+        "default_profile",
     }
 )
+
+PROFILE_KEYS = frozenset(
+    {
+        "base_url",
+        "api_key",
+        "model",
+        "kv",
+        "ctx",
+        "no_spec",
+        "no_autostart",
+        "effort",
+        "temp",
+        "max_tokens",
+        "max_steps",
+        "show_thinking",
+        "show_diff",
+        "raw_output",
+        "all_tools",
+        "approval",
+        "allow_outside_workspace",
+    }
+)
+
+
+def _expand_env_str(value: str) -> str:
+    return _ENV_PLACEHOLDER_RE.sub(lambda m: os.environ.get(m.group(1), m.group(0)), value)
+
+
+@dataclass(frozen=True)
+class CustomCommand:
+    """User- or project-defined `/command` backed by a Markdown prompt template."""
+
+    name: str  # without leading slash, e.g. "review"
+    description: str
+    template: str
+    source: str  # "user" or "project"
+    path: str
+
+    def render(self, arguments: str = "") -> str:
+        arg_str = (arguments or "").strip()
+        if "$ARGUMENTS" in self.template:
+            return self.template.replace("$ARGUMENTS", arg_str).strip()
+        if arg_str:
+            return f"{self.template.strip()}\n\n{arg_str}"
+        return self.template.strip()
 
 
 def user_config_path() -> Path:
@@ -95,7 +146,22 @@ def _read_config_file(path: Path, warn: Callable[[str], None]) -> Dict[str, Any]
     for k, v in raw.items():
         if k not in KNOWN_CONFIG_KEYS:
             continue
-        if k == "mcp_config" and isinstance(v, str) and v.strip():
+        if k == "api_key" and isinstance(v, str):
+            out[k] = _expand_env_str(v)
+        elif k == "profiles" and isinstance(v, dict):
+            cleaned_profiles: Dict[str, Dict[str, Any]] = {}
+            for pname, pval in v.items():
+                if not isinstance(pname, str) or not pname.strip() or not isinstance(pval, dict):
+                    continue
+                pdict: Dict[str, Any] = {}
+                for pk, pv in pval.items():
+                    if pk not in PROFILE_KEYS:
+                        continue
+                    pdict[pk] = _expand_env_str(pv) if pk == "api_key" and isinstance(pv, str) else pv
+                if pdict:
+                    cleaned_profiles[pname.strip()] = pdict
+            out[k] = cleaned_profiles
+        elif k == "mcp_config" and isinstance(v, str) and v.strip():
             p = Path(os.path.expanduser(v.strip()))
             out[k] = str(p if p.is_absolute() else (cfg_dir / p).resolve())
         elif k == "tool_modules" and isinstance(v, list):
@@ -134,8 +200,103 @@ def load_config(
                 if m not in combined:
                     combined.append(m)
             proj = dict(proj, tool_modules=combined)
+        if "profiles" in merged and "profiles" in proj:
+            merged_profiles = dict(merged["profiles"])
+            for pname, pval in proj["profiles"].items():
+                base_p = dict(merged_profiles.get(pname) or {})
+                base_p.update(pval)
+                merged_profiles[pname] = base_p
+            proj = dict(proj, profiles=merged_profiles)
         merged.update(proj)
     return merged
+
+
+def load_profiles(
+    cwd: Optional[str | Path] = None,
+    *,
+    warn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Return merged named backend profiles from user and project config files."""
+    cfg = load_config(cwd, warn=warn)
+    profs = cfg.get("profiles")
+    return dict(profs) if isinstance(profs, dict) else {}
+
+
+def _parse_command_template(path: Path) -> Tuple[str, str]:
+    """Parse optional YAML-ish frontmatter (`description: ...`) or leading `# Heading` from a `.md` template."""
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return "", ""
+    desc = ""
+    body = raw
+    if raw.startswith("---"):
+        lines = raw.splitlines()
+        end_idx = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            for fline in lines[1:end_idx]:
+                if ":" in fline:
+                    fk, fv = fline.split(":", 1)
+                    if fk.strip().lower() == "description":
+                        desc = fv.strip().strip("\"'")
+            body = "\n".join(lines[end_idx + 1 :]).strip()
+    if not desc:
+        for ln in body.splitlines():
+            s = ln.strip()
+            if s:
+                desc = s.lstrip("#").strip()[:72]
+                break
+    return desc or f"Run custom template {path.name}", body
+
+
+def load_custom_commands(cwd: Optional[str | Path] = None) -> Dict[str, CustomCommand]:
+    """Discover custom `/command` Markdown templates from user and project `commands/` folders.
+
+    Search order (later overrides earlier):
+      1. `~/.config/collider/commands/*.md` (or `$XDG_CONFIG_HOME/collider/commands/*.md`)
+      2. `<git-root>/.collider/commands/*.md`
+      3. `<cwd>/.collider/commands/*.md`
+    """
+    user_dir = user_config_path().parent / "commands"
+    work = Path(cwd or os.getcwd()).expanduser().resolve()
+    root = find_repo_root(work)
+
+    dirs: List[Tuple[str, Path]] = [("user", user_dir)]
+    if root is not None and root != work:
+        dirs.append(("project", root / ".collider" / "commands"))
+    dirs.append(("project", work / ".collider" / "commands"))
+
+    out: Dict[str, CustomCommand] = {}
+    for source, d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            entries = sorted(d.glob("*.md"), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for md in entries:
+            if not md.is_file():
+                continue
+            stem = md.stem.strip().lower()
+            if not _SAFE_CMD_NAME_RE.match(stem):
+                continue
+            try:
+                desc, body = _parse_command_template(md)
+            except OSError:
+                continue
+            if not body:
+                continue
+            out[stem] = CustomCommand(
+                name=stem,
+                description=desc,
+                template=body,
+                source=source,
+                path=str(md.resolve()),
+            )
+    return out
 
 
 def load_project_instructions(
