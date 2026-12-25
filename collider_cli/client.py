@@ -1,6 +1,7 @@
 """Zero-dependency OpenAI-compatible HTTP/SSE client and optional `fermion serve` launcher."""
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import os
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -522,6 +523,39 @@ def _error_message(body: Any) -> str:
     return json.dumps(obj)[:500]
 
 
+def _make_linux_pdeathsig_preexec(parent_pid: int) -> Optional[Callable[[], None]]:
+    """Return a preexec_fn on Linux that sets PR_SET_PDEATHSIG=SIGTERM on the child.
+
+    Because `fermion serve` runs in its own session (`start_new_session=True`), terminal SIGHUP
+    or an abrupt parent death (SIGKILL, SIGQUIT, crash) would otherwise orphan it in GPU VRAM.
+    `PR_SET_PDEATHSIG` instructs the Linux kernel to send SIGTERM to the child the instant the
+    parent process exits for any reason.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        pr_set_pdeathsig = 1
+        sig = int(signal.SIGTERM)
+    except Exception:
+        return None
+
+    def _set_pdeathsig() -> None:
+        try:
+            prctl(pr_set_pdeathsig, sig, 0, 0, 0)
+            if os.getppid() != parent_pid:
+                os.kill(os.getpid(), sig)
+        except Exception:
+            pass
+
+    return _set_pdeathsig
+
+
 @dataclass
 class ManagedServer:
     """Handle for a `fermion serve` child process spawned automatically by Collider."""
@@ -529,46 +563,265 @@ class ManagedServer:
     process: Optional[subprocess.Popen]
     status: Dict[str, Any]
     log_path: Optional[str] = None
+    _atexit_registered: bool = field(default=False, init=False, repr=False)
 
-    def stop(self) -> None:
-        """Stop the server Collider started (and anything it spawned). Safe to call more than once."""
+    def __post_init__(self) -> None:
+        if self.process is not None:
+            try:
+                atexit.register(self.stop)
+                self._atexit_registered = True
+            except Exception:
+                pass
+
+    def stop(self) -> bool:
+        """Stop the server Collider started (and anything it spawned). Safe to call more than once.
+
+        Returns True if a live child process was stopped.
+        """
+        if self._atexit_registered:
+            self._atexit_registered = False
+            try:
+                atexit.unregister(self.stop)
+            except Exception:
+                pass
         proc = self.process
         if proc is None or proc.poll() is not None:
-            return
+            return False
         posix = os.name == "posix"
         try:
             if posix:
                 os.killpg(proc.pid, signal.SIGTERM)
             else:
                 proc.terminate()
-        except Exception:
+        except BaseException:
             try:
                 proc.terminate()
-            except Exception:
+            except BaseException:
                 pass
-        try:
-            proc.wait(timeout=5.0)
-            return
-        except Exception:
-            pass
+        # Wait even if a stray Ctrl-C (KeyboardInterrupt) arrives during shutdown so we always
+        # reach the SIGKILL fallback instead of leaving the model resident in GPU VRAM.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return True
+            try:
+                proc.wait(timeout=min(0.25, max(0.05, deadline - time.monotonic())))
+                return True
+            except subprocess.TimeoutExpired:
+                continue
+            except BaseException:
+                continue
         try:
             if posix:
                 os.killpg(proc.pid, signal.SIGKILL)
             else:
                 proc.kill()
-        except Exception:
+        except BaseException:
             try:
                 proc.kill()
-            except Exception:
+            except BaseException:
                 pass
         try:
             proc.wait(timeout=3.0)
-        except Exception:
+        except BaseException:
             pass
+        return True
 
 
 def _is_loopback(host: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _fermion_studio_dir() -> str:
+    home = os.environ.get("FERMION_HOME", "").strip()
+    base = os.path.expanduser(home) if home else os.path.join(os.path.expanduser("~"), ".fermion")
+    return os.path.join(base, "studio")
+
+
+def _fermion_pid_files(port: int) -> tuple[str, str]:
+    d = _fermion_studio_dir()
+    if int(port) == 8000:
+        return os.path.join(d, "server.pid"), os.path.join(d, "server.json")
+    return os.path.join(d, f"server_{int(port)}.pid"), os.path.join(d, f"server_{int(port)}.json")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+                stat = f.read()
+            rp = stat.rfind(")")
+            if rp != -1 and stat[rp + 2 : rp + 3] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def _pid_looks_like_fermion_serve(pid: int) -> bool:
+    if not _pid_alive(pid):
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+            return ("fermion" in raw) and ("serve" in raw)
+        except OSError:
+            return False
+    if os.name == "posix":
+        try:
+            proc = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "args="],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            low = (proc.stdout or "").lower()
+            return ("fermion" in low) and ("serve" in low)
+        except Exception:
+            return False
+    return True
+
+
+def find_local_fermion_pid(port: int) -> Optional[int]:
+    """Return the live PID of a local `fermion serve` on `port` from its PID file, if verified."""
+    pid_path, _ = _fermion_pid_files(port)
+    try:
+        with open(pid_path, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if _pid_looks_like_fermion_serve(pid):
+        return pid
+    return None
+
+
+def stop_local_server(
+    client: ColliderClient,
+    *,
+    stop_fermion: bool = True,
+    unload_ollama: bool = True,
+) -> Dict[str, Any]:
+    """Stop a running local `fermion serve` or unload Ollama models from GPU memory.
+
+    Only operates on loopback addresses (`127.0.0.1`, `localhost`, `::1`).
+    """
+    if not _is_loopback(client.host):
+        return {
+            "stopped": False,
+            "kind": "remote",
+            "message": f"Refusing to stop non-local server at {client.base_url}.",
+        }
+
+    if stop_fermion:
+        pid = find_local_fermion_pid(client.port)
+        if pid is not None:
+            pid_path, meta_path = _fermion_pid_files(client.port)
+            sent = False
+            if os.name == "posix":
+                try:
+                    pgid = os.getpgid(pid)
+                    if pgid == pid:
+                        os.killpg(pid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                    sent = True
+                except ProcessLookupError:
+                    sent = True
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        sent = True
+                    except OSError:
+                        pass
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    sent = True
+                except OSError:
+                    pass
+
+            if sent:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and _pid_alive(pid):
+                    time.sleep(0.1)
+                if _pid_alive(pid) and os.name == "posix":
+                    try:
+                        pgid = os.getpgid(pid)
+                        if pgid == pid:
+                            os.killpg(pid, signal.SIGKILL)
+                        else:
+                            os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    end_k = time.monotonic() + 2.0
+                    while time.monotonic() < end_k and _pid_alive(pid):
+                        time.sleep(0.1)
+                if not _pid_alive(pid):
+                    for p in (pid_path, meta_path):
+                        try:
+                            if os.path.exists(p):
+                                os.unlink(p)
+                        except OSError:
+                            pass
+                    return {
+                        "stopped": True,
+                        "kind": "fermion",
+                        "pid": pid,
+                        "message": f"Stopped local fermion server (pid {pid}) on port {client.port}; GPU memory freed.",
+                    }
+
+    if unload_ollama:
+        ps_info = client.get_json("/api/ps", timeout=1.0)
+        tags_info = None if isinstance(ps_info, dict) else client.get_json("/api/tags", timeout=1.0)
+        if isinstance(ps_info, dict) or isinstance(tags_info, dict):
+            targets: List[str] = []
+            if isinstance(ps_info, dict) and isinstance(ps_info.get("models"), list):
+                for m in ps_info["models"]:
+                    if isinstance(m, dict):
+                        name = str(m.get("name") or m.get("model") or "").strip()
+                        if name and name not in targets:
+                            targets.append(name)
+            if not targets and client.model:
+                targets.append(client.model)
+            unloaded: List[str] = []
+            for mname in targets:
+                res = client.post_json("/api/generate", {"model": mname, "keep_alive": 0}, timeout=10.0)
+                if res is not None:
+                    unloaded.append(mname)
+            if unloaded:
+                return {
+                    "stopped": True,
+                    "kind": "ollama",
+                    "models": unloaded,
+                    "message": f"Unloaded Ollama model(s) from GPU: {', '.join(unloaded)}.",
+                }
+            return {
+                "stopped": False,
+                "kind": "ollama",
+                "models": [],
+                "message": f"No Ollama models were loaded on {client.base_url}.",
+            }
+
+    return {
+        "stopped": False,
+        "kind": "none",
+        "message": f"No managed local fermion or Ollama model found at {client.base_url}.",
+    }
 
 
 def _is_port_open(host: str, port: int) -> bool:
@@ -643,6 +896,7 @@ def ensure_local_server(
     kv: str = "auto",
     ctx: Optional[str] = None,
     no_spec: bool = False,
+    low_vram: bool = False,
     effort: str = "medium",
     quiet: bool = False,
     startup_timeout: float = 1800.0,
@@ -679,7 +933,8 @@ def ensure_local_server(
             f"  fermion serve {client.model} --kv {kv}"
         )
 
-    eff_kv = resolve_kv_alias(kv, ctx=ctx)
+    eff_ctx = ctx or ("32k" if low_vram else None)
+    eff_kv = resolve_kv_alias("compact" if (low_vram and str(kv or "auto").lower() == "auto") else kv, ctx=eff_ctx)
     cmd = [
         *fermion_cmd,
         "serve",
@@ -693,32 +948,43 @@ def ensure_local_server(
         "--effort",
         effort,
     ]
-    if ctx:
-        cmd.extend(["--ctx", str(ctx)])
-    if no_spec:
+    if eff_ctx:
+        cmd.extend(["--ctx", str(eff_ctx)])
+    if no_spec or low_vram:
         cmd.append("--no-spec")
+    if low_vram:
+        cmd.extend(["--parallel", "1"])
 
     log_path = _server_log_path()
-    ctx_str = f" · {str(ctx).upper()} ctx" if ctx else ""
+    ctx_str = f" · {str(eff_ctx).upper()} ctx" if eff_ctx else ""
+    lv_str = " · low-VRAM" if low_vram else ""
     if not quiet:
         print(
             f"[collider] Starting `fermion serve {client.model}` "
-            f"({local_cache_label(kv, ctx=ctx)}{ctx_str}) on http://{client.host}:{client.port}/v1 ...",
+            f"({local_cache_label(eff_kv, ctx=eff_ctx)}{ctx_str}{lv_str}) on http://{client.host}:{client.port}/v1 ...",
             file=sys.stderr,
             flush=True,
         )
 
     log_f = open(log_path, "ab")
+    popen_kw: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": log_f,
+        "stderr": subprocess.STDOUT,
+        "start_new_session": (os.name == "posix"),
+        # Windows: its own process group, so a Ctrl-C in Collider does not also stop the server it started
+        "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0,
+    }
+    if low_vram:
+        child_env = dict(os.environ)
+        child_env.setdefault("N2_ATTN_ELEMS_FIXED", "1")
+        child_env.setdefault("N2_ATTN_ELEMS", "1000000")
+        popen_kw["env"] = child_env
+    pdeath_fn = _make_linux_pdeathsig_preexec(os.getpid())
+    if pdeath_fn is not None:
+        popen_kw["preexec_fn"] = pdeath_fn
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            start_new_session=(os.name == "posix"),
-            # Windows: its own process group, so a Ctrl-C in Collider does not also stop the server it started
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0,
-        )
+        proc = subprocess.Popen(cmd, **popen_kw)
     except OSError as exc:
         log_f.close()
         raise RuntimeError(f"Could not start `fermion serve`: {exc}") from None

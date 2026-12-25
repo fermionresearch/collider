@@ -21,10 +21,13 @@ from .client import (
     DEFAULT_MODEL,
     KV_PUBLIC_CHOICES,
     ColliderClient,
+    _is_loopback,
     ensure_local_server,
     find_fermion_command,
+    find_local_fermion_pid,
     kv_display_label,
     local_cache_label,
+    stop_local_server,
 )
 from .config import load_config, load_custom_commands, load_profiles, load_project_instructions
 from .hooks import load_hooks
@@ -33,7 +36,7 @@ from .sessions import latest_session, load_session
 from .theme import THEME_CHOICES
 from .tools import ToolRegistry, get_background_manager, register_builtin_tools
 
-_KNOWN_SUBCMDS = {"cli", "agent", "chat", "tools", "status", "doctor"}
+_KNOWN_SUBCMDS = {"cli", "agent", "chat", "tools", "status", "doctor", "stop"}
 
 
 class _VersionAction(argparse.Action):
@@ -109,9 +112,19 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         help="Disable speculative decoding (the draft head) when auto-starting `fermion serve`; output is the same either way",
     )
     p.add_argument(
+        "--low-vram",
+        action="store_true",
+        help="Optimize auto-started `fermion serve` for 8 GB GPUs (--parallel 1, --no-spec, --kv compact, capped prefill attention chunks, 32K default ctx)",
+    )
+    p.add_argument(
         "--no-autostart",
         action="store_true",
         help="Do not auto-spawn `fermion serve`; require an already-running server",
+    )
+    p.add_argument(
+        "--unload-on-exit",
+        action="store_true",
+        help="Unload model / stop local server on exit even if it was already running before Collider started",
     )
     p.add_argument("--effort", default="medium", choices=list(EFFORT_CHOICES), help="Reasoning effort: none, low, medium, high, xhigh (default: medium)")
     p.add_argument("--temp", type=float, default=0.4, help="Sampling temperature (default: 0.4)")
@@ -213,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument("--version", action=_VersionAction, nargs=0, help="show the version (and whether a newer release exists) and exit")
-    sub = ap.add_subparsers(dest="cmd", metavar="{cli,chat,tools,status,doctor}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{cli,chat,tools,status,doctor,stop}")
 
     p_cli = sub.add_parser("cli", help="Interactive or one-shot local agent session with tools")
     _add_shared_args(p_cli)
@@ -252,6 +265,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--api-key", default=os.environ.get("COLLIDER_API_KEY") or DEFAULT_API_KEY)
     p_doc.add_argument("--model", default=os.environ.get("COLLIDER_MODEL") or DEFAULT_MODEL)
     p_doc.add_argument("--json", action="store_true")
+
+    p_stop = sub.add_parser("stop", help="Stop a running local fermion serve or unload Ollama models from GPU")
+    p_stop.add_argument(
+        "--base-url",
+        default=os.environ.get("COLLIDER_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or DEFAULT_BASE_URL,
+    )
+    p_stop.add_argument("--api-key", default=os.environ.get("COLLIDER_API_KEY") or DEFAULT_API_KEY)
+    p_stop.add_argument("--model", default=os.environ.get("COLLIDER_MODEL") or DEFAULT_MODEL)
+    p_stop.add_argument("--profile", default=None, metavar="NAME", help="Use a named backend profile from config")
+    p_stop.add_argument("--no-config", action="store_true", help="Ignore config files")
+    p_stop.add_argument("--json", action="store_true")
 
     return ap
 
@@ -479,8 +503,12 @@ def _apply_config(
         args.ctx = str(cfg["ctx"])
     if "no_spec" in cfg and isinstance(cfg["no_spec"], bool) and can_set("no_spec"):
         args.no_spec = cfg["no_spec"]
+    if "low_vram" in cfg and isinstance(cfg["low_vram"], bool) and can_set("low_vram"):
+        args.low_vram = cfg["low_vram"]
     if "no_autostart" in cfg and isinstance(cfg["no_autostart"], bool) and can_set("no_autostart"):
         args.no_autostart = cfg["no_autostart"]
+    if "unload_on_exit" in cfg and isinstance(cfg["unload_on_exit"], bool) and can_set("unload_on_exit"):
+        args.unload_on_exit = cfg["unload_on_exit"]
     if "effort" in cfg and cfg["effort"] in EFFORT_CHOICES and can_set("effort"):
         args.effort = cfg["effort"]
     if "temp" in cfg and isinstance(cfg["temp"], (int, float)) and can_set("temp"):
@@ -520,6 +548,20 @@ def _apply_config(
         args.tool_module = merged_mods
 
 
+def _cmd_stop(args) -> int:
+    client = ColliderClient(base_url=args.base_url, api_key=args.api_key, model=args.model)
+    try:
+        res = stop_local_server(client)
+    finally:
+        client.close()
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("stopped") else 1
+    mark = "✓" if res.get("stopped") else "•"
+    print(f"{mark} {res.get('message', '')}")
+    return 0 if res.get("stopped") else 1
+
+
 def _cmd_run(args) -> int:
     client = ColliderClient(base_url=args.base_url, api_key=args.api_key, model=args.model)
     prompt_text = " ".join(args.prompt).strip() if getattr(args, "prompt", None) else None
@@ -529,7 +571,7 @@ def _cmd_run(args) -> int:
     def _on_term(signum, _frame):
         raise SystemExit(128 + int(signum))
 
-    for _sig in ("SIGTERM", "SIGHUP"):
+    for _sig in ("SIGTERM", "SIGHUP", "SIGQUIT"):
         if hasattr(signal, _sig):
             try:
                 signal.signal(getattr(signal, _sig), _on_term)
@@ -565,9 +607,18 @@ def _cmd_run(args) -> int:
             kv=args.kv,
             ctx=args.ctx,
             no_spec=bool(args.no_spec),
+            low_vram=bool(getattr(args, "low_vram", False)),
             effort=args.effort,
             quiet=bool(prompt_text),
         )
+
+        def _on_unload(active_client: ColliderClient) -> str:
+            if managed is not None and managed.process is not None and active_client.base_url == client.base_url:
+                if managed.stop():
+                    return "Stopped local server started by Collider; GPU memory freed."
+            res = stop_local_server(active_client)
+            return str(res.get("message") or "Done.")
+
         return run_agent_session(
             client,
             reg,
@@ -591,6 +642,7 @@ def _cmd_run(args) -> int:
             raw_output=bool(getattr(args, "raw_output", False)),
             theme=str(getattr(args, "theme", "default") or "default"),
             hook_runner=hooks,
+            on_unload=_on_unload,
             bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
         )
@@ -601,12 +653,47 @@ def _cmd_run(args) -> int:
         print(file=sys.stderr)
         return 130
     finally:
-        get_background_manager().stop_all()
+        # Guard every cleanup step individually so an error or stray Ctrl-C in one step can
+        # never skip stopping the auto-started local GPU server.
+        try:
+            get_background_manager().stop_all()
+        except BaseException:
+            pass
         for b in bridges:
-            b.close()
-        client.close()
-        if managed is not None and managed.process is not None:
-            managed.stop()
+            try:
+                b.close()
+            except BaseException:
+                pass
+        stopped_managed = False
+        try:
+            if managed is not None and managed.process is not None:
+                stopped_managed = bool(managed.stop())
+                if stopped_managed and prompt_text is None and sys.stderr.isatty():
+                    print("[collider] Stopped local server (GPU memory freed).", file=sys.stderr, flush=True)
+            elif getattr(args, "unload_on_exit", False):
+                res = stop_local_server(client)
+                if res.get("stopped") and prompt_text is None and sys.stderr.isatty():
+                    print(f"[collider] {res.get('message')}", file=sys.stderr, flush=True)
+            elif (
+                prompt_text is None
+                and sys.stderr.isatty()
+                and managed is not None
+                and managed.process is None
+                and _is_loopback(client.host)
+                and find_local_fermion_pid(client.port) is not None
+            ):
+                print(
+                    f"[collider] Note: {client.base_url} was already running before Collider started "
+                    "(run `collider stop` or use `--unload-on-exit` to unload from GPU).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except BaseException:
+            pass
+        try:
+            client.close()
+        except BaseException:
+            pass
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -639,6 +726,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _cmd_status(args)
         if args.cmd == "doctor":
             return _cmd_doctor(args)
+        if args.cmd == "stop":
+            try:
+                _apply_config(parser, raw, args)
+            except RuntimeError as exc:
+                print(f"✗ {exc}", file=sys.stderr)
+                return 1
+            return _cmd_stop(args)
         if args.cmd in ("cli", "agent", "chat"):
             try:
                 _apply_config(parser, raw, args)

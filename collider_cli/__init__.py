@@ -10,6 +10,7 @@ from .client import (
     kv_display_label,
     parse_ctx_tokens,
     resolve_kv_alias,
+    stop_local_server,
 )
 from .config import CustomCommand, load_config, load_custom_commands, load_profiles, load_project_instructions, save_user_config_updates
 from .hooks import HookRunner, HookSpec, load_hooks
@@ -59,4 +60,5 @@ __all__ = [
     "save_session",
     "save_user_config_updates",
     "shimmer_text",
+    "stop_local_server",
 ]

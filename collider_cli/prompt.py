@@ -59,6 +59,7 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/sessions", "[all]", "List saved sessions", takes_arg=False),
     SlashCommandSpec("/export", "[path.md]", "Export this session transcript to Markdown", takes_arg=False),
     SlashCommandSpec("/status", "", "Query server health and KV cache telemetry"),
+    SlashCommandSpec("/unload", "", "Unload the model from GPU / stop the local server"),
     SlashCommandSpec("/exit", "", "Quit Collider"),
 )
 
@@ -895,4 +896,7 @@ class InteractivePrompt:
             out.flush()
             raise
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
+            except Exception:
+                pass

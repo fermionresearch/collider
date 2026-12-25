@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .client import ColliderClient
+from .client import ColliderClient, stop_local_server
 from .config import CustomCommand, save_user_config_updates, user_config_path
 from .hooks import HookRunner
 from .markdown import MarkdownStreamer
@@ -1094,7 +1094,7 @@ class AgentSession:
         project_instructions: Optional[str] = None,
         effort: str = "medium",
         temperature: float = 0.4,
-        max_tokens: int = 16384,
+        max_tokens: int = 48128,
         max_steps: int = 50,
         show_thinking: bool = True,
         allow_outside_workspace: bool = False,
@@ -1969,7 +1969,18 @@ class AgentSession:
                 return res
             except RuntimeError as exc:
                 msg = str(exc)
-                if "context window" not in msg and "context_length" not in msg:
+                low_msg = msg.lower()
+                is_ctx_err = (
+                    "context window" in low_msg
+                    or "context_length" in low_msg
+                    or "maximum context length" in low_msg
+                )
+                is_gpu_oom = (
+                    "not enough free gpu memory" in low_msg
+                    or "out of memory" in low_msg
+                    or "alloc_failed" in low_msg
+                )
+                if not (is_ctx_err or is_gpu_oom):
                     raise
                 attempts += 1
                 m = re.search(r"length (\d+) exceeds (?:active )?context window (\d+)", msg)
@@ -1977,14 +1988,34 @@ class AgentSession:
                     self.context_window = int(m.group(2))
                     self._last_prompt_tokens = int(m.group(1))
                     self._last_prompt_chars = self._msg_chars(self.messages + extra)
-                target = int((self.context_window or 32768) * (0.6 if attempts == 1 else 0.4))
+                m_gpu = re.search(r"read a ([\d,]+)-token prompt", msg)
+                if is_gpu_oom and m_gpu:
+                    fail_tok = int(m_gpu.group(1).replace(",", ""))
+                    self._last_prompt_tokens = fail_tok
+                    self._last_prompt_chars = self._msg_chars(self.messages + extra)
+                    # Learn the GPU's effective prefill ceiling so subsequent turns proactively compact before OOM.
+                    learned_cap = max(4096, int(fail_tok * 0.85))
+                    if not self.context_window or learned_cap < self.context_window:
+                        self.context_window = learned_cap
+                base_cap = self.context_window or 32768
+                target = int(base_cap * ((0.65 if is_gpu_oom else 0.6) if attempts == 1 else 0.4))
                 if attempts > 3 or not (self._compact(target) or self._trim_old_tool_outputs()
                                         or self._drop_oldest_turn() or self._trim_old_tool_outputs(keep_last=1)):
+                    if is_gpu_oom:
+                        raise RuntimeError(
+                            "Not enough free GPU memory for this conversation even after compacting. "
+                            "Try /compact, /clear, or restart with `--low-vram --ctx 24k`."
+                        ) from None
                     raise RuntimeError(
                         "The conversation no longer fits in the model's context window. Type /clear to start over, "
                         "or restart the server with a larger --ctx."
                     ) from None
-                err.write(_c(DIM, "  [context full: shortened older messages and retried]\n", color))
+                note = (
+                    "  [GPU memory tight: shortened older messages and retried]\n"
+                    if is_gpu_oom
+                    else "  [context full: shortened older messages and retried]\n"
+                )
+                err.write(_c(DIM, note, color))
                 err.flush()
 
     def _repair_history(self) -> None:
@@ -2550,6 +2581,7 @@ HELP_TEXT = (
     "  /sessions [all]     List saved sessions (current folder, or all folders)\n"
     "  /export [path.md]   Export this session transcript to a Markdown file\n"
     "  /status             Query server health and KV cache telemetry\n"
+    "  /unload             Unload the model from GPU / stop the local server\n"
     "  /exit               Quit Collider (also Ctrl-D, or Ctrl-C twice)"
 )
 
@@ -2603,6 +2635,7 @@ def run_agent_session(
     raw_output: bool = False,
     theme: str = "default",
     hook_runner: Optional[HookRunner] = None,
+    on_unload: Optional[Callable[[ColliderClient], str]] = None,
     bell_after_s: float = 15.0,
     max_steps: int = 50,
 ) -> int:
@@ -3316,6 +3349,14 @@ def run_agent_session(
                         print(_c(GREEN, f"✓ Exported session to {exp_path} ({len(md_body.encode('utf-8'))} bytes).", color))
                     except OSError as exc:
                         print(_c(RED, f"✗ Could not export session: {exc}", color))
+                    continue
+                if cmd == "/unload":
+                    msg = (
+                        on_unload(session.client)
+                        if on_unload is not None
+                        else str(stop_local_server(session.client).get("message") or "Done.")
+                    )
+                    print(_c(GREEN, f"✓ {msg}", color))
                     continue
                 if cmd == "/status":
                     st = session.client.status(timeout=2.0)
