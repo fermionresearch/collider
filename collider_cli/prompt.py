@@ -40,6 +40,12 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/approval", "<mode>", "Set approval mode (workspace|edits|ask)", takes_arg=True),
     SlashCommandSpec("/undo", "", "Revert file changes from the last turn"),
     SlashCommandSpec("/review", "[ref]", "Review current git diff (or diff against <ref>)", takes_arg=False),
+    SlashCommandSpec("/commit", "", "Draft a commit message from git diff and commit after approval", takes_arg=False),
+    SlashCommandSpec("/ps", "", "List managed background processes", takes_arg=False),
+    SlashCommandSpec("/kill", "<id|all>", "Stop a managed background process (or all)", takes_arg=True),
+    SlashCommandSpec("/copy", "[code]", "Copy last answer (or last code block) to clipboard", takes_arg=False),
+    SlashCommandSpec("/paste-image", "[prompt]", "Attach a clipboard image (Wayland/X11/macOS) for vision models", takes_arg=False),
+    SlashCommandSpec("/config", "[set k v]", "Show or persist settings in ~/.config/collider/config.json", takes_arg=False),
     SlashCommandSpec("/context", "", "Show token usage, context bar, and KV cache stats"),
     SlashCommandSpec("/compact", "[focus]", "Summarize older turns to free context space", takes_arg=False),
     SlashCommandSpec("/save", "[name]", "Save the current session (optionally named)", takes_arg=False),
@@ -56,6 +62,7 @@ _SUBCOMMAND_ARGS = {
     "/think": ("on", "off"),
     "/diff": ("on", "off"),
     "/sessions": ("all",),
+    "/copy": ("code",),
 }
 
 _SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".tox", "dist", "build"})

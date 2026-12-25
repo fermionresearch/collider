@@ -57,9 +57,9 @@ collider --kv fp16                    # FP16 (Standard) cache
 ```
 
 In an interactive session:
-- Type **`/`** for a live filterable slash-command popup (`↑`/`↓`, `Tab`, `Enter`, `Esc`), including `/context`, `/compact`, `/save`, `/resume` (with live session picker), `/sessions`, `/profile` (live profile picker), `/model` (live `/v1/models` picker), `/theme` (`cyberpunk`, `neon`, `ocean`, `default`, `mono`), `/review`, `/export`, `/undo`, `/diff`, `/approval`, `/effort`, `/think`, `/tools`, `/clear`, `/status`, `/exit`, plus any custom `.md` commands.
-- Type **`@`** for a live workspace file picker and inline `@path` or `@path:10-40` context attachments.
-- Power-user line editing: **`Ctrl-R`** reverse history search, **`Ctrl-Left` / `Ctrl-Right`** (or `Alt-B`/`Alt-F`) word jumping, **`Alt-Enter`** for editable in-prompt newlines, plus `"""..."""`, trailing `\`, and paste detection. Output renders streaming ANSI Markdown (`--raw` disables it) with a live rainbow-shimmering prefill spinner, and framed themes (`cyberpunk`, `neon`, `ocean`) draw TrueColor gradient bars + a live `ctx XX%` footer around your prompt.
+- Type **`/`** for a live filterable slash-command popup (`↑`/`↓`, `Tab`, `Enter`, `Esc`), including `/context`, `/compact`, `/save`, `/resume` (with live session picker), `/sessions`, `/profile` (live profile picker), `/model` (live `/v1/models` picker), `/theme` (`cyberpunk`, `neon`, `ocean`, `default`, `mono` — add `--save` to persist), `/config`, `/review`, `/commit`, `/ps`, `/kill`, `/copy [code]`, `/paste-image`, `/export`, `/undo`, `/diff`, `/approval`, `/effort`, `/think`, `/tools`, `/clear`, `/status`, `/exit`, plus any custom `.md` commands.
+- Type **`@`** for a live workspace file picker and inline `@path`, `@path:10-40`, or multimodal vision `@image.png` attachments (plus `/paste-image` for Wayland/X11/macOS clipboard screenshots).
+- Power-user line editing: **`Ctrl-R`** reverse history search, **`Ctrl-Left` / `Ctrl-Right`** (or `Alt-B`/`Alt-F`) word jumping, **`Alt-Enter`** for editable in-prompt newlines, plus `"""..."""`, trailing `\`, and paste detection. Output renders streaming ANSI Markdown (`--raw` disables it) with rainbow-shimmering waiting/tool indicators, and framed themes (`cyberpunk`, `neon`, `ocean`) draw TrueColor gradient bars + a live `ctx XX%` footer around your prompt.
 - Ctrl-C stops the current answer or tool and returns to the prompt. Ctrl-C twice, Ctrl-D or `/exit` quits.
 
 One-shot mode exits with 0 when the task finished, 1 on an error (no server, a bad `--tool-module`), and 130 on Ctrl-C.
@@ -69,12 +69,12 @@ One-shot mode exits with 0 when the task finished, 1 on an error (no server, a b
 - **Colored unified diffs & `/undo`:** Interactive `edit_file` and `write_file` calls print concise colored unified diffs (`--no-diff` or `/diff off` hides them). Every turn's file changes are snapshotted in memory so `/undo` reverts them cleanly and informs the model.
 - **Atomic multi-hunk `edit_file`:** Pass `old_text`/`new_text` for a single change or `edits=[{old_text, new_text}]` for atomic multi-hunk edits (validated before writing; preserves CRLF line endings and UTF-8 BOM).
 - **Parallel read-only tools & `glob_files`:** Consecutive read-only calls (`read_file`, `list_dir`, `search_files`, `glob_files`, and `@registry.tool(read_only=True)` plugins) execute concurrently while preserving deterministic result order.
-- **Live shell preview & completion bell:** Long `terminal` commands show a compact dimmed rolling tail (last 4 lines) while running and collapse cleanly on exit. Turns taking longer than 15s ring a terminal bell (`--no-bell` or `"bell_after_s": 0` disables).
-- **Git awareness & exports:** The startup banner shows your current git branch and dirty file counts; `/review [ref]` feeds `git diff` straight to the model for code review, and `/export [path.md]` saves the full session transcript as Markdown.
+- **Live shell preview, background processes & completion bell:** Long `terminal` commands shimmer while running, show a compact dimmed rolling tail (last 4 lines), and collapse cleanly on exit. Extra tools (`--all-tools`) include managed background processes (`start_process`, `read_process`, `stop_process` — cleaned up automatically on exit, manageable via `/ps` and `/kill <id|all>`) and HTML-to-Markdown `web_fetch`. Turns taking longer than 15s ring a terminal bell (`--no-bell` or `"bell_after_s": 0` disables).
+- **Git awareness, clipboard & exports:** The startup banner shows your current git branch and dirty file counts; `/review [ref]` feeds `git diff` straight to the model for code review, `/commit` drafts and confirms a commit message from your diff, `/copy [code]` copies the last reply or code block to your clipboard, and `/export [path.md]` saves the full session transcript as Markdown.
 - **Approval modes (`--approval`):**
   - `workspace` *(default)*: prompts only before writes outside the current directory (`--allow-outside-workspace` skips it).
-  - `edits`: auto-approves in-workspace file edits, prompts before risky/mutating shell commands (`rm`, `git reset`, `python -c`, `sudo`, package installs, etc.) and `delete_file`.
-  - `ask`: prompts before every file modification and shell command.
+  - `edits`: auto-approves in-workspace file edits, prompts before risky/mutating shell commands (`rm`, `git reset`, `python -c`, `sudo`, package installs, background processes, etc.) and `delete_file`.
+  - `ask`: shows a pre-apply colored unified diff preview and prompts before every file modification and shell command.
 
 ## Configuration, Project Instructions & Sessions
 

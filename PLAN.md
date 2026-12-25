@@ -40,6 +40,8 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 | **Phase 5** | Live Prompt Power-Ups, Custom Commands & Multi-Backend Profiles | `prompt.py`, `config.py`, `agent.py`, `cli.py` |
 | **Phase 6** | Streaming Shell Output, Git Workflows & Session Export | `tools.py`, `agent.py`, `sessions.py` |
 | **Phase 7** | Cyberpunk & TrueColor Gradient Themeing | `theme.py` *(new)*, `prompt.py`, `markdown.py`, `agent.py`, `cli.py`, `config.py` |
+| **Phase 8** | Multimodal Vision, Wayland Clipboard & Clean Web Fetch | `agent.py`, `prompt.py`, `tools.py`, `sessions.py` |
+| **Phase 9** | Pre-Apply Diff Approval, Background Processes & Shimmer Polish | `tools.py`, `agent.py`, `prompt.py`, `config.py` |
 
 ---
 
@@ -222,6 +224,45 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 
 ---
 
+### Phase 8 — Multimodal Vision, Wayland Clipboard & Clean Web Fetch
+
+**Goal:** Enable vision workflows for local multimodal models (`gemma-4-26b-a4b`, `inkling-2-mini`, Ollama vision), seamless Linux/Wayland clipboard integration, and token-efficient web fetching.
+
+#### Deliverables
+1. **Multimodal Vision Attachments (`agent.py`, `sessions.py`)**
+   - Extend `@file` mention handling so image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, up to 10 MB) attach as OpenAI multi-part `image_url` (`data:image/...;base64,...`) blocks instead of being skipped.
+   - Add `/paste-image [prompt]` to capture screenshots directly from the system clipboard (`wl-paste`, `xclip`, `pbcopy`/macOS `pngpaste`) and attach them to the next or immediate prompt.
+   - Handle multi-part `content` lists cleanly in token estimation, `/compact`, session preview, and `/export`.
+2. **Clipboard Copy (`/copy [code]` in `agent.py`, `prompt.py`)**
+   - `/copy` copies the last assistant response to the system clipboard (`wl-copy`, `xclip`, `xsel`, `pbcopy`, `clip`).
+   - `/copy code` extracts and copies just the last fenced code block without triple backticks.
+3. **HTML-to-Markdown in `web_fetch` (`tools.py`)**
+   - Pure-stdlib `html.parser` converter stripping `<script>`, `<style>`, `<noscript>`, and `<svg>` while preserving headings, links, lists, and code blocks (`raw: true` opt-out).
+
+#### Verification
+- Unit tests for `@image.png` multi-part payload encoding, `/paste-image` queuing & immediate turns, `/copy` & `/copy code` extraction, multi-part session export/compaction, and HTML-to-Markdown `web_fetch` conversion.
+
+---
+
+### Phase 9 — Pre-Apply Diff Approval, Background Processes & TUI Polish
+
+**Goal:** Turn approval mode into a pre-write code-review gate, support managed background dev servers, shimmer active running tools, and add `/commit` & `/config` persistence.
+
+#### Deliverables
+1. **Pre-Apply Diff Preview in Approval Prompts (`agent.py`)**
+   - When `--approval ask` prompts before `edit_file` or `write_file`, compute and render the colored unified diff preview *before* asking `Allow? [y/N/a=always]` so users inspect every changed line before disk is touched.
+2. **Managed Background Processes (`tools.py`, `agent.py`, `prompt.py`)**
+   - Built-in process manager (`start_process`, `read_process`, `stop_process` under `--all-tools`) with process-group tracking, rolling log capture, automatic teardown on Collider exit, and interactive `/ps` + `/kill <id>` commands.
+3. **Shimmering Active Tools, `/commit` & `/theme --save` (`agent.py`, `config.py`, `prompt.py`)**
+   - Sweep the active theme's rainbow shimmer across running `⚙ terminal(...)` / tool lines while they execute.
+   - Built-in `/commit` command (drafts a concise commit message from staged/unstaged `git diff`, shows it with `[y/N]`, and runs `git commit`).
+   - `/theme <name> --save` and `/config` to persist theme, approval, effort, or default profile directly into `~/.config/collider/config.json`.
+
+#### Verification
+- Unit tests for pre-apply diff computation (single & multi-hunk `edit_file`, `write_file`), background process lifecycle & exit cleanup, `/commit` confirmation flow, and `/theme --save` / `/config` config-file persistence.
+
+---
+
 ## 4. Progress Tracking
 
 - [x] **Phase 1:** Coding Tools, Diffs, Safety & Bug Fixes
@@ -231,3 +272,5 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 - [x] **Phase 5:** Live Prompt Power-Ups, Custom Commands & Multi-Backend Profiles
 - [x] **Phase 6:** Streaming Shell Output, Git Workflows & Session Export
 - [x] **Phase 7:** Cyberpunk & TrueColor Gradient Themeing
+- [x] **Phase 8:** Multimodal Vision, Wayland Clipboard & Clean Web Fetch
+- [x] **Phase 9:** Pre-Apply Diff Approval, Background Processes & TUI Polish

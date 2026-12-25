@@ -1,6 +1,7 @@
 """Interactive and one-shot local agent loop for Fermion Collider (Apache-2.0)."""
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import datetime
 import difflib
@@ -18,12 +19,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .client import ColliderClient
-from .config import CustomCommand
+from .config import CustomCommand, save_user_config_updates, user_config_path
 from .markdown import MarkdownStreamer
 from .prompt import InteractivePrompt, SlashCommandSpec, install_readline_completer, supports_live_prompt
 from .sessions import export_session_markdown, history_file, list_sessions, load_session, save_session
 from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
-from .tools import ToolRegistry, _looks_binary
+from .tools import ToolRegistry, _looks_binary, get_background_manager, preview_edit_file
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -548,19 +549,33 @@ _MENTION_RE = re.compile(
 )
 MAX_MENTION_FILE_CHARS = 16000
 MAX_MENTION_TOTAL_CHARS = 48000
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+IMAGE_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 
 
-def expand_file_mentions(text: str, cwd: str) -> Tuple[str, List[str]]:
-    """Expand valid `@path` or `@path:start-end` mentions into tagged file blocks appended to `text`.
+def _image_block_from_bytes(data: bytes, mime: str) -> Dict[str, Any]:
+    b64 = base64.b64encode(data).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+
+
+def expand_mentions(text: str, cwd: str) -> Tuple[str, List[str], List[Dict[str, Any]]]:
+    """Expand valid `@path` / `@path:start-end` text mentions and `@image.png` vision attachments.
 
     Emails (`user@example.com`), Python decorators (`@property`), and non-existent paths are left untouched.
-    Returns `(expanded_text, attached_labels)`.
+    Returns `(expanded_text, attached_labels, image_blocks)`.
     """
     if "@" not in text:
-        return text, []
+        return text, [], []
     root = Path(cwd).expanduser().resolve()
     blocks: List[str] = []
     attached: List[str] = []
+    images: List[Dict[str, Any]] = []
     seen: set[Tuple[str, Optional[int], Optional[int]]] = set()
     total_chars = 0
 
@@ -582,6 +597,25 @@ def expand_file_mentions(text: str, cwd: str) -> Tuple[str, List[str]]:
         if key in seen:
             continue
         seen.add(key)
+
+        try:
+            disp = os.path.relpath(resolved, root)
+            if disp.startswith(".."):
+                disp = str(resolved)
+        except ValueError:
+            disp = str(resolved)
+
+        ext = resolved.suffix.lower()
+        if ext in IMAGE_MIME_TYPES and start_ln is None:
+            try:
+                sz = resolved.stat().st_size
+                if 0 < sz <= MAX_IMAGE_BYTES:
+                    data = resolved.read_bytes()
+                    images.append(_image_block_from_bytes(data, IMAGE_MIME_TYPES[ext]))
+                    attached.append(f"{disp} (image, {sz / 1024.0:.1f} KB)")
+            except OSError:
+                pass
+            continue
 
         try:
             with resolved.open("rb") as fh:
@@ -616,18 +650,89 @@ def expand_file_mentions(text: str, cwd: str) -> Tuple[str, List[str]]:
         if len(body) > budget:
             body = body[:budget] + f"\n[... truncated to {budget} chars ...]"
         total_chars += len(body)
-        try:
-            disp = os.path.relpath(resolved, root)
-            if disp.startswith(".."):
-                disp = str(resolved)
-        except ValueError:
-            disp = str(resolved)
         blocks.append(f'<file path="{disp}"{range_attr}>\n{body}\n</file>')
         attached.append(f"{disp}{label_range} ({n_lines} lines)")
 
-    if not blocks:
-        return text, []
-    return text + "\n\n" + "\n\n".join(blocks), attached
+    expanded = text + "\n\n" + "\n\n".join(blocks) if blocks else text
+    return expanded, attached, images
+
+
+def expand_file_mentions(text: str, cwd: str) -> Tuple[str, List[str]]:
+    """Backward-compatible wrapper returning `(expanded_text, attached_labels)` for text mentions."""
+    expanded, attached, _images = expand_mentions(text, cwd)
+    return expanded, attached
+
+
+def extract_last_code_block(text: str) -> Optional[str]:
+    """Extract the inner contents of the last fenced Markdown code block, or None if absent."""
+    matches = list(re.finditer(r"```[A-Za-z0-9_.+-]*\n(.*?)```", text or "", re.DOTALL))
+    if not matches:
+        return None
+    return matches[-1].group(1).rstrip("\n")
+
+
+def copy_to_clipboard(text: str) -> Tuple[bool, str]:
+    """Copy `text` to the system clipboard using available native CLI tools."""
+    candidates: List[List[str]] = []
+    if shutil.which("wl-copy"):
+        candidates.append(["wl-copy"])
+    if shutil.which("xclip"):
+        candidates.append(["xclip", "-selection", "clipboard"])
+    if shutil.which("xsel"):
+        candidates.append(["xsel", "--clipboard", "--input"])
+    if shutil.which("pbcopy"):
+        candidates.append(["pbcopy"])
+    if os.name == "nt" and shutil.which("clip"):
+        candidates.append(["clip"])
+    if not candidates:
+        return False, "No clipboard utility found (install wl-copy, xclip, xsel, or pbcopy)."
+    last_err = ""
+    for cmd in candidates:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=5.0,
+            )
+            if proc.returncode == 0:
+                return True, cmd[0]
+            last_err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_err = str(exc)
+    return False, last_err or "Clipboard command failed."
+
+
+def read_clipboard_image() -> Tuple[Optional[Tuple[bytes, str]], str]:
+    """Read an image from the system clipboard (Wayland `wl-paste`, X11 `xclip`, or macOS `pngpaste`)."""
+    attempts: List[Tuple[List[str], str]] = []
+    if shutil.which("wl-paste"):
+        attempts.append((["wl-paste", "--no-newline", "--type", "image/png"], "image/png"))
+        attempts.append((["wl-paste", "--no-newline", "--type", "image/jpeg"], "image/jpeg"))
+    if shutil.which("xclip"):
+        attempts.append((["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], "image/png"))
+        attempts.append((["xclip", "-selection", "clipboard", "-t", "image/jpeg", "-o"], "image/jpeg"))
+    if shutil.which("pngpaste"):
+        attempts.append((["pngpaste", "-"], "image/png"))
+    if not attempts:
+        return None, "No image clipboard utility found (install wl-paste, xclip, or pngpaste)."
+    for cmd, mime in attempts:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5.0,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                if len(proc.stdout) > MAX_IMAGE_BYTES:
+                    return None, f"Clipboard image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MB limit."
+                return (proc.stdout, mime), cmd[0]
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None, "No image found in the clipboard."
 
 
 class _Spinner:
@@ -695,6 +800,65 @@ class _Spinner:
             if self._drawn:
                 try:
                     self._stream.write("\r\033[2K")
+                    self._stream.flush()
+                except Exception:
+                    pass
+                self._drawn = False
+
+
+class _ToolShimmer:
+    """Animates a smooth rainbow/theme shimmer across `  ⚙ <summary>` while a tool runs."""
+
+    def __init__(self, stream, summary: str, *, enabled: bool = True, theme: Optional[Theme] = None):
+        self._stream = stream
+        self._summary = summary
+        self._theme = theme or get_theme("default")
+        self._enabled = bool(enabled and self._theme.shimmer_stops and not self._theme.mono)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._drawn = False
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if not self._enabled:
+            return
+        self._stop.clear()
+        self._drawn = False
+        th = self._theme
+
+        def _loop() -> None:
+            idx = 0
+            if self._stop.wait(0.18):
+                return
+            while not self._stop.is_set():
+                shimmed = shimmer_text(self._summary, idx, th.shimmer_stops, base_rgb=th.shimmer_base, color=True)
+                gear = th.style(th.accent, "⚙", True)
+                idx += 1
+                with self._lock:
+                    if self._stop.is_set():
+                        break
+                    try:
+                        self._stream.write(f"\r\033[2K  {gear} {shimmed}")
+                        self._stream.flush()
+                        self._drawn = True
+                    except Exception:
+                        break
+                self._stop.wait(0.08)
+
+        self._thread = threading.Thread(target=_loop, name="collider-tool-shimmer", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if not self._enabled:
+            return
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=0.25)
+        with self._lock:
+            if self._drawn:
+                try:
+                    self._stream.write(f"\r\033[2K{_c(DIM, f'  ⚙ {self._summary}', True)}")
                     self._stream.flush()
                 except Exception:
                     pass
@@ -974,6 +1138,7 @@ class AgentSession:
         self._last_prompt_chars = 0
         self._last_cached_tokens = 0
         self._undo_stack: List[List[Dict[str, Any]]] = []
+        self._pending_images: List[Tuple[Dict[str, Any], str]] = []
         self.session_id: Optional[str] = session_id
         self.session_name: Optional[str] = session_name
         self.session_created_at: Optional[str] = session_created_at
@@ -1050,13 +1215,13 @@ class AgentSession:
             a = {}
         if not isinstance(a, dict):
             a = {}
-        if fn_name == "terminal":
+        if fn_name in ("terminal", "start_process"):
             cmd = str(a.get("command") or "")
             if self.approval == "ask":
                 return f"run shell command: {cmd[:120]}"
             risk = shell_command_risk(cmd)
-            if risk:
-                return f"run shell command ({risk}): {cmd[:120]}"
+            if risk or fn_name == "start_process":
+                return f"run shell command ({risk or 'background process'}): {cmd[:120]}"
             return None
         if fn_name == "delete_file" and self.approval in ("edits", "ask"):
             target = a.get("path") or "file"
@@ -1393,7 +1558,15 @@ class AgentSession:
         transcript_parts: List[str] = []
         for m in older:
             role = str(m.get("role") or "unknown").upper()
-            content = str(m.get("content") or "").strip()
+            raw_c = m.get("content")
+            if isinstance(raw_c, list):
+                t_bits = [str(p.get("text") or "") for p in raw_c if isinstance(p, dict) and p.get("type") == "text"]
+                n_img = sum(1 for p in raw_c if isinstance(p, dict) and p.get("type") == "image_url")
+                if n_img:
+                    t_bits.append(f"[{n_img} image(s) attached]")
+                content = "\n".join(b for b in t_bits if b).strip()
+            else:
+                content = str(raw_c or "").strip()
             if role == "TOOL" and len(content) > 1200:
                 content = content[:800] + "\n[... truncated ...]\n" + content[-300:]
             elif len(content) > 4000:
@@ -1495,7 +1668,16 @@ class AgentSession:
     def _msg_chars(self, msgs: Optional[List[Dict[str, Any]]] = None) -> int:
         n = 0
         for m in (self.messages if msgs is None else msgs):
-            n += len(str(m.get("content") or "")) + 16
+            c = m.get("content")
+            if isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        n += len(str(part.get("text") or ""))
+                    elif isinstance(part, dict) and part.get("type") == "image_url":
+                        n += 768  # approximate token-equivalent char weight for an attached image
+                n += 16
+            else:
+                n += len(str(c or "")) + 16
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
                 n += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or "")) + 16
@@ -1530,8 +1712,14 @@ class AgentSession:
         start, end = users[0], users[1]
         del self.messages[start:end]
         first = self.messages[start]
-        if not str(first.get("content") or "").startswith(self.DROPPED_NOTE):
-            self.messages[start] = dict(first, content=f"{self.DROPPED_NOTE}\n\n{first.get('content') or ''}")
+        fc = first.get("content")
+        if isinstance(fc, list):
+            updated_parts = list(fc)
+            if not (updated_parts and isinstance(updated_parts[0], dict) and str(updated_parts[0].get("text") or "").startswith(self.DROPPED_NOTE)):
+                updated_parts.insert(0, {"type": "text", "text": self.DROPPED_NOTE})
+            self.messages[start] = dict(first, content=updated_parts)
+        elif not str(fc or "").startswith(self.DROPPED_NOTE):
+            self.messages[start] = dict(first, content=f"{self.DROPPED_NOTE}\n\n{fc or ''}")
         return True
 
     def _compact(self, target_tokens: int) -> bool:
@@ -1625,14 +1813,26 @@ class AgentSession:
         interactive: bool = False,
         out_stream=None,
         err_stream=None,
+        extra_images: Optional[List[Tuple[Dict[str, Any], str]]] = None,
     ) -> Dict[str, Any]:
-        expanded_text, attached = expand_file_mentions(user_text, self.cwd)
+        expanded_text, attached, img_blocks = expand_mentions(user_text, self.cwd)
+        queued = list(self._pending_images)
+        self._pending_images.clear()
+        if extra_images:
+            queued.extend(extra_images)
+        for blk, lbl in queued:
+            img_blocks.append(blk)
+            attached.append(lbl)
         if attached and interactive:
             o = out_stream or sys.stdout
             o.write(_c(DIM, f"  📎 attached {', '.join(attached)}\n", _use_color(o)))
             o.flush()
         n_before = len(self.messages)
-        self.messages.append({"role": "user", "content": expanded_text})
+        if img_blocks:
+            user_content: Any = [{"type": "text", "text": expanded_text}, *img_blocks]
+        else:
+            user_content = expanded_text
+        self.messages.append({"role": "user", "content": user_content})
         try:
             return self._run_turn(interactive=interactive, out_stream=out_stream, err_stream=err_stream)
         except KeyboardInterrupt:
@@ -1867,6 +2067,7 @@ class AgentSession:
                     ms: float,
                     outside: List[str],
                     snap: Optional[Dict[str, Any]],
+                    skip_diff: bool = False,
                 ) -> None:
                     nonlocal wrap_up
                     is_err = tool_out.startswith('{"error"')
@@ -1876,7 +2077,7 @@ class AgentSession:
                         t_stream.write(_c(YELLOW, f"    blocked: {', '.join(outside)} is outside the workspace\n", t_color))
                     if not is_err and snap is not None:
                         diff_txt = self._record_and_format_diff(snap, turn_changes, color=t_color)
-                        if diff_txt and interactive:
+                        if diff_txt and interactive and not skip_diff:
                             t_stream.write(diff_txt)
                     t_stream.flush()
                     key = _call_key(fn_name, fn_args) + "\x00" + str(hash(tool_out))
@@ -1958,13 +2159,37 @@ class AgentSession:
                         t0 = time.perf_counter()
                         outside = self._outside_paths(fn_name, fn_args)
                         snap: Optional[Dict[str, Any]] = None
+                        pre_diff_shown = False
+
+                        def _maybe_show_pre_diff() -> None:
+                            nonlocal pre_diff_shown
+                            if pre_diff_shown or not interactive or not self.show_diff or fn_name not in ("edit_file", "write_file"):
+                                return
+                            try:
+                                parsed_a = json.loads(fn_args) if isinstance(fn_args, str) and fn_args.strip() else (fn_args if isinstance(fn_args, dict) else {})
+                            except Exception:
+                                parsed_a = {}
+                            if not isinstance(parsed_a, dict):
+                                return
+                            lbl_p, bef, aft = preview_edit_file(parsed_a, self.cwd)
+                            if lbl_p is not None and bef != aft:
+                                diff_pre = format_unified_diff(lbl_p, bef, aft, color=t_color, theme=self.theme)
+                                if diff_pre:
+                                    t_stream.write("\n" + diff_pre)
+                                    t_stream.flush()
+                                    pre_diff_shown = True
+
                         try:
+                            if outside:
+                                _maybe_show_pre_diff()
                             if outside and not self._allowed_outside(fn_name, outside):
                                 tool_out = json.dumps({"error": f"not allowed: {', '.join(outside)} is outside the workspace "
                                                                 f"{self.cwd}. Change files inside it, or ask the user to run "
                                                                 "Collider with --allow-outside-workspace."})
                             else:
                                 approval_reason = self._approval_reason(fn_name, fn_args)
+                                if approval_reason:
+                                    _maybe_show_pre_diff()
                                 if approval_reason and not self._confirm_approval(approval_reason):
                                     tool_out = json.dumps({
                                         "error": f"not allowed by --approval {self.approval}: {approval_reason}. "
@@ -1973,16 +2198,29 @@ class AgentSession:
                                 else:
                                     snap = self._snapshot_before_write(fn_name, fn_args)
                                     tail_preview = None
+                                    tool_shimmer = _ToolShimmer(
+                                        t_stream,
+                                        summary,
+                                        enabled=bool(interactive and t_color and not pre_diff_shown),
+                                        theme=self.theme,
+                                    )
                                     if fn_name == "terminal" and interactive and t_color and self.registry is not None:
                                         tail_preview = _ShellTailPreview(
                                             t_stream,
                                             _c(DIM, f"  ⚙ {summary}", t_color),
                                             enabled=True,
                                         )
-                                        self.registry.set_shell_output_callback(tail_preview.push)
+
+                                        def _on_shell_line(ln: str) -> None:
+                                            tool_shimmer.stop()
+                                            tail_preview.push(ln)
+
+                                        self.registry.set_shell_output_callback(_on_shell_line)
+                                    tool_shimmer.start()
                                     try:
                                         tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
                                     finally:
+                                        tool_shimmer.stop()
                                         if tail_preview is not None and self.registry is not None:
                                             self.registry.set_shell_output_callback(None)
                                             tail_preview.clear()
@@ -1991,7 +2229,7 @@ class AgentSession:
                             t_stream.flush()
                             raise
                         ms = (time.perf_counter() - t0) * 1000.0
-                        _record_tool_result(tc, fn_name, fn_args, tool_out, ms, outside, snap)
+                        _record_tool_result(tc, fn_name, fn_args, tool_out, ms, outside, snap, skip_diff=pre_diff_shown)
                 continue
 
             if tcs and not self.tools_enabled:
@@ -2034,6 +2272,12 @@ HELP_TEXT = (
     "  /approval <mode>    Set approval mode (workspace, edits, ask)\n"
     "  /undo               Revert file changes from the last turn\n"
     "  /review [ref]       Review current git diff (or diff against <ref>)\n"
+    "  /commit             Draft a commit message from git diff and commit after confirmation\n"
+    "  /ps                 List managed background processes\n"
+    "  /kill <id|all>      Stop a managed background process (or all)\n"
+    "  /copy [code]        Copy last assistant reply (or last code block) to clipboard\n"
+    "  /paste-image [text] Attach clipboard screenshot for vision models\n"
+    "  /config [set k v]   View or save defaults to ~/.config/collider/config.json\n"
     "  /context            Show token usage, context window capacity, and KV cache stats\n"
     "  /compact [focus]    Summarize older turns with the model to free context space\n"
     "  /save [name]        Save the current session (optionally with a name)\n"
@@ -2227,11 +2471,23 @@ def run_agent_session(
         right = f"{ctx_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
         return "/ commands · @ file · Ctrl-R history", right
 
+    def _kill_provider(prefix: str) -> List[Tuple[str, str]]:
+        p_low = prefix.lower()
+        out_k: List[Tuple[str, str]] = []
+        running_bg = [p for p in get_background_manager().list() if p["running"]]
+        if running_bg and "all".startswith(p_low):
+            out_k.append(("all", f"stop all {len(running_bg)} running processes"))
+        for p in running_bg:
+            if p["id"].lower().startswith(p_low):
+                out_k.append((p["id"], f"pid {p['pid']} · {p['command'][:48]}"))
+        return out_k
+
     arg_providers = {
         "/resume": _resume_provider,
         "/profile": _profile_provider,
         "/model": _model_provider,
         "/theme": _theme_provider,
+        "/kill": _kill_provider,
     }
 
     rl_mod = None
@@ -2452,7 +2708,10 @@ def run_agent_session(
                     )
                     continue
                 if cmd == "/theme":
-                    target_th = text[len("/theme"):].strip().lower()
+                    raw_args = parts[1:]
+                    save_flag = "--save" in raw_args
+                    name_args = [a for a in raw_args if a != "--save"]
+                    target_th = name_args[0].lower() if name_args else ""
                     if not target_th:
                         print(f"Current theme: {session.theme.name}")
                         for tname in THEME_CHOICES:
@@ -2460,13 +2719,161 @@ def run_agent_session(
                             mark = "*" if tname == session.theme.name else " "
                             swatch = gradient_rule(8, t.rule_stops, char="█", color=color) if (color and t.rule_stops) else "        "
                             print(f"  {mark} {tname:11s} {swatch}  {t.description}")
+                        print(_c(DIM, "  Tip: /theme cyberpunk --save  (persists to config.json)", color))
                         continue
                     if target_th not in THEME_CHOICES:
                         print(_c(RED, f"✗ Unknown theme {target_th!r}. Available: {', '.join(THEME_CHOICES)}", color))
                         continue
                     session.theme = get_theme(target_th)
                     preview = gradient_text(f"Theme set to {session.theme.name}", session.theme.banner_stops, color=color, bold=True) if (color and session.theme.banner_stops) else f"Theme set to {session.theme.name}"
-                    print(f"{session.theme.style(session.theme.success, '✓', color)} {preview} — {session.theme.description}")
+                    saved_note = ""
+                    if save_flag:
+                        try:
+                            cp = save_user_config_updates({"theme": session.theme.name})
+                            saved_note = f" (saved to {cp})"
+                        except OSError as exc:
+                            saved_note = f" (could not save: {exc})"
+                    print(f"{session.theme.style(session.theme.success, '✓', color)} {preview} — {session.theme.description}{saved_note}")
+                    continue
+                if cmd == "/config":
+                    if len(parts) >= 4 and parts[1].lower() == "set":
+                        ckey = parts[2].strip()
+                        raw_val = text.split(None, 3)[3].strip()
+                        parsed_val: Any = None
+                        valid = True
+                        if ckey == "theme" and raw_val.lower() in THEME_CHOICES:
+                            parsed_val = raw_val.lower()
+                            session.theme = get_theme(parsed_val)
+                        elif ckey == "approval" and raw_val.lower() in APPROVAL_CHOICES:
+                            parsed_val = raw_val.lower()
+                            session.approval = parsed_val
+                        elif ckey == "effort" and normalize_effort(raw_val):
+                            parsed_val = normalize_effort(raw_val)
+                            session.effort = str(parsed_val)
+                        elif ckey in ("all_tools", "show_diff", "show_thinking", "raw_output", "allow_outside_workspace"):
+                            low = raw_val.lower()
+                            if low in ("true", "1", "on", "yes"):
+                                parsed_val = True
+                            elif low in ("false", "0", "off", "no"):
+                                parsed_val = False
+                            else:
+                                valid = False
+                            if valid:
+                                if ckey == "show_diff":
+                                    session.show_diff = bool(parsed_val)
+                                elif ckey == "show_thinking":
+                                    session.show_thinking = bool(parsed_val)
+                                elif ckey == "raw_output":
+                                    session.raw_output = bool(parsed_val)
+                                elif ckey == "allow_outside_workspace":
+                                    session.allow_outside = bool(parsed_val)
+                        elif ckey == "bell_after_s":
+                            try:
+                                parsed_val = max(0.0, float(raw_val))
+                                bell_after_s = parsed_val
+                            except ValueError:
+                                valid = False
+                        elif ckey == "default_profile":
+                            parsed_val = raw_val
+                        else:
+                            valid = False
+                        if not valid:
+                            print(_c(RED, f"✗ Invalid config setting: {ckey} = {raw_val!r}", color))
+                            continue
+                        try:
+                            cp = save_user_config_updates({ckey: parsed_val})
+                            print(_c(GREEN, f"✓ Saved {ckey} = {parsed_val!r} to {cp}.", color))
+                        except OSError as exc:
+                            print(_c(RED, f"✗ Could not save config: {exc}", color))
+                        continue
+                    print(f"Config file: {user_config_path()}")
+                    print(f"  theme={session.theme.name} · effort={session.effort} · approval={session.approval}")
+                    print(f"  show_diff={session.show_diff} · show_thinking={session.show_thinking} · raw_output={session.raw_output} · bell_after_s={bell_after_s:g}")
+                    print(_c(DIM, "  Usage: /config set <theme|approval|effort|show_diff|show_thinking|raw_output|all_tools|bell_after_s|default_profile> <value>", color))
+                    continue
+                if cmd == "/ps":
+                    procs = get_background_manager().list()
+                    if not procs:
+                        print("  No managed background processes.")
+                    else:
+                        print("\nManaged background processes:")
+                        for p in procs:
+                            st_lbl = "RUNNING" if p["running"] else f"EXITED({p['exit_code']})"
+                            print(f"  - {p['id']:5s} [{st_lbl:10s}] pid={p['pid']} ({p['elapsed_s']:.1f}s)  {p['command']}")
+                        print()
+                    continue
+                if cmd == "/kill":
+                    target_id = parts[1].strip() if len(parts) >= 2 else ""
+                    if not target_id:
+                        print("Usage: /kill <id|all>  (run /ps to list processes)")
+                        continue
+                    if target_id.lower() == "all":
+                        n_stopped = get_background_manager().stop_all()
+                        print(_c(GREEN, f"✓ Stopped {n_stopped} background process(es).", color))
+                    else:
+                        res_k = get_background_manager().stop(target_id)
+                        if res_k.get("error"):
+                            print(_c(RED, f"✗ {res_k['error']}", color))
+                        else:
+                            print(_c(GREEN, f"✓ Stopped {target_id} (pid {res_k['pid']}).", color))
+                    continue
+                if cmd == "/commit":
+                    if not shutil.which("git"):
+                        print(_c(RED, "✗ git is not installed.", color))
+                        continue
+                    # Prefer staged changes; otherwise offer to commit all tracked modified changes
+                    staged_proc = subprocess.run(
+                        ["git", "diff", "--cached"],
+                        cwd=session.cwd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15.0,
+                    )
+                    diff_for_commit = (staged_proc.stdout or "").strip()
+                    use_all_flag = False
+                    if not diff_for_commit:
+                        diff_all, err_msg = gather_git_diff(session.cwd)
+                        if diff_all is None:
+                            print(_c(YELLOW, err_msg, color))
+                            continue
+                        diff_for_commit = diff_all
+                        use_all_flag = True
+                    if len(diff_for_commit) > 20000:
+                        diff_for_commit = diff_for_commit[:20000] + "\n[... truncated ...]"
+                    try:
+                        draft_res = session.client.stream_chat_completion(
+                            messages=[
+                                {"role": "system", "content": "Write a concise, accurate single-line git commit message (<=72 chars, imperative mood). Output ONLY the commit message, no quotes or markdown."},
+                                {"role": "user", "content": f"Draft a commit message for this diff:\n\n{diff_for_commit}"},
+                            ],
+                            tools=None,
+                            effort="low",
+                            temperature=0.2,
+                            max_tokens=128,
+                        )
+                        commit_msg = " ".join((draft_res.get("content") or "").strip().splitlines()[:1]).strip().strip("\"`")
+                    except Exception as exc:
+                        print(_c(RED, f"✗ Could not draft commit message: {exc}", color))
+                        continue
+                    if not commit_msg:
+                        print(_c(YELLOW, "Model returned an empty commit message.", color))
+                        continue
+                    scope_note = "all tracked changes (`git commit -a`)" if use_all_flag else "staged changes"
+                    print(f"\nProposed commit message ({scope_note}):\n  {_c(BOLD, commit_msg, color)}")
+                    ans = session.confirm(f"Commit with this message? [y/N] ") if session.confirm else "n"
+                    if (ans or "").strip().lower() in ("y", "yes"):
+                        c_cmd = ["git", "commit", "-a", "-m", commit_msg] if use_all_flag else ["git", "commit", "-m", commit_msg]
+                        c_proc = subprocess.run(c_cmd, cwd=session.cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30.0)
+                        if c_proc.returncode == 0:
+                            first_out = (c_proc.stdout or "").strip().splitlines()[0] if (c_proc.stdout or "").strip() else "Committed."
+                            print(_c(GREEN, f"✓ {first_out}", color))
+                        else:
+                            print(_c(RED, f"✗ git commit failed: {(c_proc.stderr or c_proc.stdout).strip()}", color))
+                    else:
+                        print(_c(DIM, "Commit cancelled.", color))
                     continue
                 if cmd == "/think":
                     session.show_thinking = (
@@ -2560,6 +2967,26 @@ def run_agent_session(
                             print(f"  - {r['id']}{tag}  ({r['turns']} turns, {ts})  {r['preview']}")
                         print()
                     continue
+                if cmd == "/copy":
+                    copy_code = len(parts) >= 2 and parts[1].lower() == "code"
+                    last_assistant = next(
+                        (str(m.get("content") or "") for m in reversed(session.messages) if m.get("role") == "assistant" and m.get("content")),
+                        "",
+                    )
+                    if not last_assistant:
+                        print(_c(YELLOW, "No assistant reply to copy yet.", color))
+                        continue
+                    payload_txt = extract_last_code_block(last_assistant) if copy_code else last_assistant
+                    if payload_txt is None:
+                        print(_c(YELLOW, "No fenced code block found in the last assistant reply.", color))
+                        continue
+                    ok_cp, detail = copy_to_clipboard(payload_txt)
+                    if ok_cp:
+                        kind_lbl = "code block" if copy_code else "last reply"
+                        print(_c(GREEN, f"✓ Copied {kind_lbl} ({len(payload_txt)} chars) via {detail}.", color))
+                    else:
+                        print(_c(RED, f"✗ Could not copy to clipboard: {detail}", color))
+                    continue
                 if cmd == "/export":
                     raw_out = text[len("/export"):].strip()
                     if raw_out:
@@ -2608,6 +3035,21 @@ def run_agent_session(
                         "security/safety issues, regressions, and concrete improvements (with file/line references):\n\n"
                         f"```diff\n{diff_txt}\n```"
                     )
+                elif cmd == "/paste-image":
+                    img_res, info_str = read_clipboard_image()
+                    if img_res is None:
+                        print(_c(YELLOW, info_str, color))
+                        continue
+                    img_bytes, img_mime = img_res
+                    blk = _image_block_from_bytes(img_bytes, img_mime)
+                    lbl = f"clipboard ({img_mime}, {len(img_bytes) / 1024.0:.1f} KB)"
+                    inline_prompt = text[len("/paste-image"):].strip()
+                    session._pending_images.append((blk, lbl))
+                    if inline_prompt:
+                        text = inline_prompt
+                    else:
+                        print(_c(GREEN, f"✓ Attached {lbl} via {info_str} — type your prompt next.", color))
+                        continue
                 else:
                     print(_c(YELLOW, f"Unknown command: {cmd} (try /help)", color))
                     continue

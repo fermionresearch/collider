@@ -365,3 +365,35 @@ def load_project_instructions(
         loaded.append(label)
 
     return "\n\n".join(sections), loaded
+
+
+def save_user_config_updates(updates: Dict[str, Any]) -> Path:
+    """Merge `updates` into the user's `config.json` atomically while preserving existing settings."""
+    import tempfile
+
+    cfg_path = user_config_path()
+    existing: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = raw
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            existing = {}
+    for k, v in updates.items():
+        if k in KNOWN_CONFIG_KEYS:
+            existing[k] = v
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(cfg_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, cfg_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return cfg_path

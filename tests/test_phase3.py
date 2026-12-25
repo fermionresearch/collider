@@ -38,7 +38,8 @@ class TestPromptCompletions(unittest.TestCase):
         kind2, items2 = get_completions("/co", 3, ".")
         self.assertEqual(kind2, "slash")
         names = [it.insert.strip() for it in items2]
-        self.assertEqual(names, ["/context", "/compact"])
+        for expected in ("/copy", "/context", "/compact"):
+            self.assertIn(expected, names)
         self.assertTrue(all(it.submit_on_enter for it in items2))
 
         kind3, items3 = get_completions("/eff", 4, ".")
@@ -103,16 +104,15 @@ class TestFileMentions(unittest.TestCase):
     def test_expands_file_and_line_range_and_ignores_emails_and_binary(self):
         with tempfile.TemporaryDirectory() as td:
             Path(td, "code.py").write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
-            png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + b"\x00" * 17
-            Path(td, "pic.png").write_bytes(png)
+            Path(td, "prog.bin").write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
 
-            prompt = "Email user@example.com about @code.py:2-3 and @pic.png and @missing.py and @property"
+            prompt = "Email user@example.com about @code.py:2-3 and @prog.bin and @missing.py and @property"
             expanded, attached = expand_file_mentions(prompt, td)
             self.assertEqual(attached, ["code.py:2-3 (2 lines)"])
             self.assertIn('<file path="code.py" lines="2-3">', expanded)
             self.assertIn("2: line2\n3: line3", expanded)
             self.assertNotIn("line4", expanded)
-            self.assertNotIn("pic.png\"", expanded)
+            self.assertNotIn("prog.bin\"", expanded)
 
     def test_mentions_flow_into_agent_turn(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1,7 +1,9 @@
 """Extensible Tool Registry and built-in local tools for Fermion Collider."""
 from __future__ import annotations
 
+import atexit
 import fnmatch
+import html.parser
 import importlib
 import importlib.util
 import inspect
@@ -12,11 +14,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MAX_TOOL_OUTPUT_CHARS = 16000
 MAX_READ_BYTES = 8 * 1024 * 1024
@@ -332,6 +336,108 @@ def _alias_collider_cli() -> None:
             pass
 
 
+class _HTMLToMarkdown(html.parser.HTMLParser):
+    """Minimal stdlib HTML-to-Markdown stripper for token-efficient `web_fetch` results."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "head"})
+    _BLOCK_TAGS = frozenset({"p", "div", "section", "article", "main", "header", "footer", "blockquote", "tr", "hr"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_pre = False
+        self._in_code = False
+        self._link_href: Optional[str] = None
+        self._link_text: List[str] = []
+        self._parts: List[str] = []
+
+    def _emit(self, text: str) -> None:
+        if self._link_href is not None:
+            self._link_text.append(text)
+        else:
+            self._parts.append(text)
+
+    def handle_starttag(self, tag: str, attrs: List[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._emit(f"\n\n{'#' * int(t[1])} ")
+        elif t == "br":
+            self._emit("\n")
+        elif t == "li":
+            self._emit("\n- ")
+        elif t == "pre":
+            self._in_pre = True
+            self._emit("\n```\n")
+        elif t == "code" and not self._in_pre:
+            self._in_code = True
+            self._emit("`")
+        elif t == "a":
+            href = dict(attrs).get("href")
+            if href and not href.startswith(("javascript:", "#")):
+                self._link_href = href.strip()
+                self._link_text = []
+        elif t in self._BLOCK_TAGS:
+            self._emit("\n\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._emit("\n\n")
+        elif t == "pre":
+            self._in_pre = False
+            self._emit("\n```\n")
+        elif t == "code" and self._in_code:
+            self._in_code = False
+            self._emit("`")
+        elif t == "a" and self._link_href is not None:
+            label = " ".join("".join(self._link_text).split())
+            href = self._link_href
+            self._link_href = None
+            self._link_text = []
+            if label and label != href:
+                self._parts.append(f"[{label}]({href})")
+            elif label:
+                self._parts.append(label)
+        elif t in self._BLOCK_TAGS:
+            self._emit("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+        if self._in_pre:
+            self._emit(data)
+        else:
+            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            self._emit(collapsed)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self._parts)
+        lines = [ln.rstrip() for ln in raw.splitlines()]
+        cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+        return cleaned.strip()
+
+
+def html_to_markdown(html_text: str) -> str:
+    """Convert raw HTML to compact Markdown/plain text using stdlib `html.parser`."""
+    parser = _HTMLToMarkdown()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return html_text
+    return parser.get_markdown()
+
+
 def _resolve_path(raw: str, base_dir: str) -> Path:
     p = Path(raw).expanduser()
     if not p.is_absolute():
@@ -622,6 +728,208 @@ def _find_all_spans(haystack: str, needle: str) -> List[tuple[int, int]]:
         spans.append((pos, pos + step))
         start = pos + step
     return spans
+
+
+class BackgroundProcessManager:
+    """Managed background shell processes (dev servers, watchers) cleaned up automatically on exit."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._procs: Dict[str, Dict[str, Any]] = {}
+
+    def start(self, command: str, workdir: str) -> Dict[str, Any]:
+        bash = ("/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")) if os.name == "posix" else None
+        popen_kw: Dict[str, Any] = dict(
+            cwd=workdir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if os.name == "posix":
+            popen_kw["start_new_session"] = True
+        env = dict(os.environ)
+        env.update({"PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb", "NO_COLOR": "1", "PYTHONUNBUFFERED": "1"})
+        popen_kw["env"] = env
+        proc = subprocess.Popen([bash, "-c", command], **popen_kw) if bash else subprocess.Popen(command, shell=True, **popen_kw)
+
+        ring: "deque[str]" = deque(maxlen=500)
+        ring_lock = threading.Lock()
+
+        def _reader() -> None:
+            buf = ""
+            try:
+                assert proc.stdout is not None
+                while True:
+                    chunk = proc.stdout.read1(8192) if hasattr(proc.stdout, "read1") else proc.stdout.read(8192)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    if "\n" in buf or "\r" in buf:
+                        parts = re.split(r"[\r\n]+", buf)
+                        buf = parts[-1]
+                        with ring_lock:
+                            for p in parts[:-1]:
+                                cleaned = clean_terminal_text(p)
+                                if cleaned.strip():
+                                    ring.append(cleaned)
+            except (OSError, ValueError):
+                pass
+            finally:
+                if buf.strip():
+                    with ring_lock:
+                        ring.append(clean_terminal_text(buf))
+
+        t = threading.Thread(target=_reader, name=f"collider-bg-{proc.pid}", daemon=True)
+        t.start()
+        with self._lock:
+            pid_key = f"bg{self._next_id}"
+            self._next_id += 1
+            self._procs[pid_key] = {
+                "id": pid_key,
+                "proc": proc,
+                "command": command,
+                "workdir": workdir,
+                "started_at": time.monotonic(),
+                "ring": ring,
+                "ring_lock": ring_lock,
+                "thread": t,
+            }
+        return {"ok": True, "id": pid_key, "pid": proc.pid, "command": command, "running": proc.poll() is None}
+
+    def read(self, proc_id: str, tail_lines: int = 80) -> Dict[str, Any]:
+        with self._lock:
+            entry = self._procs.get(proc_id)
+        if entry is None:
+            return {"error": f"Unknown background process: {proc_id!r}"}
+        proc: subprocess.Popen = entry["proc"]
+        n = max(1, min(500, int(tail_lines or 80)))
+        with entry["ring_lock"]:
+            lines = list(entry["ring"])[-n:]
+        rc = proc.poll()
+        return {
+            "id": proc_id,
+            "pid": proc.pid,
+            "command": entry["command"],
+            "running": rc is None,
+            "exit_code": rc,
+            "output": truncate_lines("\n".join(lines), 10000, "process output") if lines else "(no output yet)",
+        }
+
+    def stop(self, proc_id: str) -> Dict[str, Any]:
+        with self._lock:
+            entry = self._procs.get(proc_id)
+        if entry is None:
+            return {"error": f"Unknown background process: {proc_id!r}"}
+        proc: subprocess.Popen = entry["proc"]
+        _kill_process_tree(proc)
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        return {"ok": True, "id": proc_id, "pid": proc.pid, "stopped": True, "exit_code": proc.poll()}
+
+    def list(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._procs.values())
+        now = time.monotonic()
+        out: List[Dict[str, Any]] = []
+        for entry in items:
+            proc: subprocess.Popen = entry["proc"]
+            rc = proc.poll()
+            out.append(
+                {
+                    "id": entry["id"],
+                    "pid": proc.pid,
+                    "running": rc is None,
+                    "exit_code": rc,
+                    "elapsed_s": round(now - entry["started_at"], 1),
+                    "command": entry["command"],
+                }
+            )
+        return out
+
+    def stop_all(self) -> int:
+        with self._lock:
+            ids = list(self._procs.keys())
+        stopped = 0
+        for pid_key in ids:
+            with self._lock:
+                entry = self._procs.get(pid_key)
+            if entry and entry["proc"].poll() is None:
+                self.stop(pid_key)
+                stopped += 1
+        return stopped
+
+
+_BG_MANAGER = BackgroundProcessManager()
+atexit.register(_BG_MANAGER.stop_all)
+
+
+def get_background_manager() -> BackgroundProcessManager:
+    return _BG_MANAGER
+
+
+def preview_edit_file(args: Dict[str, Any], base_dir: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Compute `(path_label, before_text, after_text)` for a proposed `edit_file` or `write_file` without writing."""
+    raw_path = args.get("path")
+    if not isinstance(raw_path, str) or not raw_path:
+        return None, None, None
+    p = _resolve_path(raw_path, base_dir)
+    try:
+        disp = os.path.relpath(p, os.path.realpath(base_dir))
+        if disp.startswith(".."):
+            disp = str(p)
+    except ValueError:
+        disp = str(p)
+
+    # write_file mode
+    if "content" in args and "old_text" not in args and "edits" not in args:
+        before = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
+        return disp, before, str(args.get("content", ""))
+
+    # edit_file mode
+    if not p.is_file():
+        return None, None, None
+    raw_edits = args.get("edits")
+    top_replace_all = bool(args.get("replace_all"))
+    hunks: List[Tuple[str, str, bool]] = []
+    if raw_edits is not None:
+        if not isinstance(raw_edits, list) or not raw_edits:
+            return None, None, None
+        for item in raw_edits:
+            if not isinstance(item, dict) or not str(item.get("old_text", "")):
+                return None, None, None
+            hunks.append((str(item.get("old_text", "")), str(item.get("new_text", "")), bool(item.get("replace_all", top_replace_all))))
+    else:
+        old_t = str(args.get("old_text", ""))
+        if not old_t:
+            return None, None, None
+        hunks.append((old_t, str(args.get("new_text", "")), top_replace_all))
+
+    raw_bytes = p.read_bytes()
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    cur_raw = raw_bytes[3:].decode("utf-8", errors="replace") if has_bom else raw_bytes.decode("utf-8", errors="replace")
+    has_crlf = "\r\n" in cur_raw
+    caller_uses_crlf = any("\r\n" in o or "\r\n" in n for o, n, _ in hunks)
+    cur = cur_raw.replace("\r\n", "\n") if (has_crlf and not caller_uses_crlf) else cur_raw
+
+    planned: List[Tuple[int, int, str]] = []
+    for old_t, new_t, rep_all in hunks:
+        spans = _find_all_spans(cur, old_t)
+        if not spans or (len(spans) > 1 and not rep_all):
+            return None, None, None
+        for s, e in spans:
+            planned.append((s, e, new_t))
+    ordered = sorted(planned, key=lambda x: (x[0], x[1]))
+    for prev, nxt in zip(ordered, ordered[1:]):
+        if prev[1] > nxt[0]:
+            return None, None, None
+    updated = cur
+    for s, e, new_t in sorted(planned, key=lambda x: x[0], reverse=True):
+        updated = updated[:s] + new_t + updated[e:]
+    return disp, cur, updated
 
 
 def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = False) -> ToolRegistry:
@@ -1061,9 +1369,17 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             if not (url.startswith("http://") or url.startswith("https://")):
                 return json.dumps({"error": "url must start with http:// or https://"})
             max_chars = max(500, min(20000, int(args.get("max_chars") or 8000)))
+            raw_mode = bool(args.get("raw", False))
             req = urllib.request.Request(url, headers={"User-Agent": "FermionCollider/1.0"})
             with urllib.request.urlopen(req, timeout=15) as r:
-                txt = r.read(max_chars * 2).decode("utf-8", errors="replace")
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                # Read a generous cap for HTML since scripts/markup shrink sharply after stripping
+                read_cap = max_chars * 8 if (not raw_mode and ("html" in ctype or not ctype)) else max_chars * 2
+                txt = r.read(read_cap).decode("utf-8", errors="replace")
+            head_l = txt.lstrip()[:256].lower()
+            is_html = ("html" in ctype) or head_l.startswith(("<!doctype html", "<html"))
+            if is_html and not raw_mode:
+                txt = html_to_markdown(txt)
             return _truncate(txt, max_chars)
 
         def _delete_file(args: Dict[str, Any], base_dir: str) -> str:
@@ -1135,6 +1451,28 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                 matches.append(f"[... {extra_count} more matching files not shown; narrow the pattern or path]")
             return "\n".join(matches)
 
+        def _start_process(args: Dict[str, Any], base_dir: str) -> str:
+            command = str(args.get("command", "")).strip()
+            if not command:
+                return json.dumps({"error": "command is required"})
+            workdir = str(_resolve_path(str(args["workdir"]), base_dir)) if args.get("workdir") else base_dir
+            if not Path(workdir).is_dir():
+                return json.dumps({"error": f"workdir is not a directory: {workdir}"})
+            return json.dumps(_BG_MANAGER.start(command, workdir), ensure_ascii=False)
+
+        def _read_process(args: Dict[str, Any], _base_dir: str) -> str:
+            pid_key = str(args.get("id", "")).strip()
+            if not pid_key:
+                return json.dumps({"error": "id is required"})
+            tail_lines = int(args.get("tail_lines") or 80)
+            return json.dumps(_BG_MANAGER.read(pid_key, tail_lines=tail_lines), ensure_ascii=False)
+
+        def _stop_process(args: Dict[str, Any], _base_dir: str) -> str:
+            pid_key = str(args.get("id", "")).strip()
+            if not pid_key:
+                return json.dumps({"error": "id is required"})
+            return json.dumps(_BG_MANAGER.stop(pid_key), ensure_ascii=False)
+
         for spec in (
             ToolSpec(
                 name="glob_files",
@@ -1154,12 +1492,13 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             ),
             ToolSpec(
                 name="web_fetch",
-                description="Fetch text content from an HTTP/HTTPS URL.",
+                description="Fetch text content from an HTTP/HTTPS URL (automatically converts HTML pages to clean Markdown unless raw=true).",
                 parameters={
                     "type": "object",
                     "properties": {
                         "url": {"type": "string", "description": "HTTP or HTTPS URL to fetch."},
                         "max_chars": {"type": "integer", "description": "Max characters to return (default 8000)."},
+                        "raw": {"type": "boolean", "description": "Return raw HTML without stripping tags (default false)."},
                     },
                     "required": ["url"],
                 },
@@ -1187,6 +1526,45 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                     "required": ["src", "dst"],
                 },
                 handler=_move_file,
+            ),
+            ToolSpec(
+                name="start_process",
+                description="Start a managed background shell process (e.g. dev server or watcher) that is cleaned up on exit.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "Shell command to run in the background."},
+                        "workdir": {"type": "string", "description": "Optional working directory."},
+                    },
+                    "required": ["command"],
+                },
+                handler=_start_process,
+            ),
+            ToolSpec(
+                name="read_process",
+                description="Read recent stdout/stderr output and status of a managed background process.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "Background process ID returned by start_process (e.g. 'bg1')."},
+                        "tail_lines": {"type": "integer", "description": "Recent lines to return (default 80, max 500)."},
+                    },
+                    "required": ["id"],
+                },
+                handler=_read_process,
+                read_only=True,
+            ),
+            ToolSpec(
+                name="stop_process",
+                description="Stop a managed background process and its child process group.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "Background process ID to stop (e.g. 'bg1')."},
+                    },
+                    "required": ["id"],
+                },
+                handler=_stop_process,
             ),
         ):
             registry.register(spec)

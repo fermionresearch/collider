@@ -41,10 +41,31 @@ def _sanitize_id(raw: str) -> str:
     return cleaned[:80] or _new_session_id()
 
 
+def _content_to_text(content: Any) -> str:
+    """Render string or OpenAI multi-part content list cleanly as readable text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        img_count = 0
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text":
+                    parts.append(str(item.get("text") or ""))
+                elif item.get("type") == "image_url":
+                    img_count += 1
+            elif isinstance(item, str):
+                parts.append(item)
+        if img_count:
+            parts.append(f"[{img_count} image{'s' if img_count != 1 else ''} attached]")
+        return "\n".join(p for p in parts if p).strip()
+    return str(content or "")
+
+
 def _first_user_preview(messages: List[Dict[str, Any]], limit: int = 72) -> str:
     for m in messages:
         if m.get("role") == "user":
-            txt = " ".join(str(m.get("content") or "").split())
+            txt = " ".join(_content_to_text(m.get("content")).split())
             if txt:
                 return txt if len(txt) <= limit else txt[: limit - 3] + "..."
     return "(empty)"
@@ -226,7 +247,7 @@ def export_session_markdown(
         role = str(m.get("role") or "")
         if role == "system":
             continue
-        content = str(m.get("content") or "").strip()
+        content = _content_to_text(m.get("content")).strip()
         if role == "user":
             turn_no += 1
             lines.append(f"## Turn {turn_no} — User")

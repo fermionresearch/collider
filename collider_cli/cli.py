@@ -30,7 +30,7 @@ from .config import load_config, load_custom_commands, load_profiles, load_proje
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .sessions import latest_session, load_session
 from .theme import THEME_CHOICES
-from .tools import ToolRegistry, register_builtin_tools
+from .tools import ToolRegistry, get_background_manager, register_builtin_tools
 
 _KNOWN_SUBCMDS = {"cli", "agent", "chat", "tools", "status", "doctor"}
 
@@ -590,6 +590,7 @@ def _cmd_run(args) -> int:
         print(file=sys.stderr)
         return 130
     finally:
+        get_background_manager().stop_all()
         for b in bridges:
             b.close()
         client.close()
