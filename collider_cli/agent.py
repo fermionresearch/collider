@@ -3146,25 +3146,31 @@ def run_agent_session(
                         use_all_flag = True
                     if len(diff_for_commit) > 20000:
                         diff_for_commit = diff_for_commit[:20000] + "\n[... truncated ...]"
-                    try:
-                        draft_res = session.client.stream_chat_completion(
-                            messages=[
-                                {"role": "system", "content": "Write a concise, accurate single-line git commit message (<=72 chars, imperative mood). Output ONLY the commit message, no quotes or markdown."},
-                                {"role": "user", "content": f"Draft a commit message for this diff:\n\n{diff_for_commit}"},
-                            ],
-                            tools=None,
-                            effort="low",
-                            temperature=0.2,
-                            max_tokens=128,
-                        )
-                        commit_msg = " ".join((draft_res.get("content") or "").strip().splitlines()[:1]).strip().strip("\"`")
-                    except Exception as exc:
-                        print(_c(RED, f"✗ Could not draft commit message: {exc}", color))
-                        continue
+                    scope_note = "all tracked changes (`git commit -a`)" if use_all_flag else "staged changes"
+                    manual_msg = text[len("/commit"):].strip()
+                    if manual_msg:
+                        commit_msg = " ".join(manual_msg.splitlines()[:1]).strip().strip("\"`")
+                    else:
+                        if interactive:
+                            print(_c(DIM, f"  Drafting commit message from {scope_note}...", color), flush=True)
+                        try:
+                            draft_res = session.client.stream_chat_completion(
+                                messages=[
+                                    {"role": "system", "content": "Write a concise, accurate single-line git commit message (<=72 chars, imperative mood). Output ONLY the commit message, no quotes or markdown."},
+                                    {"role": "user", "content": f"Draft a commit message for this diff:\n\n{diff_for_commit}"},
+                                ],
+                                tools=None,
+                                effort="none",
+                                temperature=0.2,
+                                max_tokens=256,
+                            )
+                            commit_msg = " ".join((draft_res.get("content") or "").strip().splitlines()[:1]).strip().strip("\"`")
+                        except Exception as exc:
+                            print(_c(RED, f"✗ Could not draft commit message: {exc}", color))
+                            continue
                     if not commit_msg:
                         print(_c(YELLOW, "Model returned an empty commit message.", color))
                         continue
-                    scope_note = "all tracked changes (`git commit -a`)" if use_all_flag else "staged changes"
                     print(f"\nProposed commit message ({scope_note}):\n  {_c(BOLD, commit_msg, color)}")
                     ans = session.confirm(f"Commit with this message? [y/N] ") if session.confirm else "n"
                     if (ans or "").strip().lower() in ("y", "yes"):
