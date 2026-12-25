@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,16 +18,16 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .client import ColliderClient, stop_local_server
 from .config import CustomCommand, save_user_config_updates, user_config_path
 from .hooks import HookRunner
 from .markdown import MarkdownStreamer
 from .prompt import InteractivePrompt, SlashCommandSpec, install_readline_completer, supports_live_prompt
-from .sessions import export_session_markdown, history_file, list_sessions, load_session, save_session
+from .sessions import export_session_markdown, history_file, list_sessions, load_session, save_session, search_sessions
 from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
-from .tools import ToolRegistry, _looks_binary, get_background_manager, preview_edit_file
+from .tools import ToolRegistry, _looks_binary, get_background_manager, preview_edit_file, run_shell_command
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -66,6 +67,7 @@ SYSTEM_PROMPT_BASE = (
     "Tool use guidelines:\n"
     "- Use tools whenever the user asks to inspect files, modify code, search a directory, or run commands.\n"
     "- Do NOT call tools for simple conversational prompts.\n"
+    "- Prefer read_file, edit_file, write_file, glob_files, and search_files over shell cat/sed/python file-editing one-liners so edits get clean diffs and /undo checkpoints.\n"
     "- Prefer read_file before edit_file, keep edits minimal and exact, and verify results with real tool output."
 )
 
@@ -981,12 +983,96 @@ def git_workspace_summary(cwd: str) -> Optional[Dict[str, Any]]:
     }
 
 
+_SUBCOMMAND_CLIS = frozenset({
+    "git", "npm", "npx", "yarn", "pnpm", "pip", "pip3", "uv", "cargo", "go",
+    "docker", "kubectl", "gh", "make", "pytest", "python", "python3", "node",
+})
+_UNSAFE_CHAIN_RE = re.compile(r"(?:&&|\|\||;|\||\$\(|`|\n)")
+
+
+def approval_prefix_key(fn_name: str, raw_args: Any) -> Optional[Tuple[str, str]]:
+    """Return `(allowlist_key, human_label)` for per-prefix session approvals, or None if not safely prefixable.
+
+    Chained shell commands (`&&`, `||`, `;`, `|`) and command substitutions (`$(...)`, backticks)
+    return None so pressing `p` can never accidentally auto-approve a compound command.
+    """
+    try:
+        a = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else {})
+    except Exception:
+        a = {}
+    if not isinstance(a, dict):
+        a = {}
+    if fn_name in ("terminal", "start_process"):
+        cmd = str(a.get("command") or "").strip()
+        if not cmd or _UNSAFE_CHAIN_RE.search(cmd):
+            return None
+        try:
+            toks = shlex.split(cmd)
+        except ValueError:
+            toks = cmd.split()
+        if not toks:
+            return None
+        prog = os.path.basename(toks[0])
+        if prog in _SUBCOMMAND_CLIS and len(toks) >= 2 and not toks[1].startswith("-"):
+            label = f"{prog} {toks[1]}"
+        else:
+            label = prog
+        return f"{fn_name}:{label}", label
+    if fn_name in ("write_file", "edit_file", "delete_file", "move_file"):
+        return f"tool:{fn_name}", fn_name
+    return None
+
+
+def detect_test_command(cwd: str, configured: Optional[str] = None) -> Optional[str]:
+    """Resolve the project's test command from config or workspace conventions."""
+    if configured and configured.strip():
+        return configured.strip()
+    root = Path(cwd)
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
+            tcmd = str(((data or {}).get("scripts") or {}).get("test") or "").strip()
+            if tcmd and "no test specified" not in tcmd.lower():
+                return "npm test"
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    if (root / "pytest.ini").is_file() or (root / "conftest.py").is_file():
+        return "pytest"
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            txt = pyproject.read_text(encoding="utf-8", errors="replace")
+            if "[tool.pytest" in txt:
+                return "pytest"
+        except OSError:
+            pass
+    tests_dir = root / "tests"
+    if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
+        return "python3 -m unittest discover -s tests"
+    if (root / "Cargo.toml").is_file():
+        return "cargo test"
+    if (root / "go.mod").is_file():
+        return "go test ./..."
+    makefile = root / "Makefile"
+    if makefile.is_file():
+        try:
+            if re.search(r"^test\s*:", makefile.read_text(encoding="utf-8", errors="replace"), re.M):
+                return "make test"
+        except OSError:
+            pass
+    return None
+
+
 def gather_git_diff(cwd: str, ref: Optional[str] = None, max_chars: int = 32000) -> Tuple[Optional[str], str]:
-    """Collect a bounded git diff for `/review [ref]`. Returns `(diff_text, label)` or `(None, reason)`."""
+    """Collect a bounded git diff for `/review [--staged|ref]`. Returns `(diff_text, label)` or `(None, reason)`."""
     if not shutil.which("git"):
         return None, "git is not installed."
     target = (ref or "").strip()
-    if target:
+    if target in ("--staged", "--cached", "staged"):
+        cmd = ["git", "diff", "--cached"]
+        label = "git diff --cached (staged)"
+    elif target:
         cmd = ["git", "diff", target]
         label = f"git diff {target}"
     else:
@@ -1151,6 +1237,7 @@ class AgentSession:
         self._undo_stack: List[List[Dict[str, Any]]] = []
         self._turn_history: List[Dict[str, Any]] = []
         self._pending_images: List[Tuple[Dict[str, Any], str]] = []
+        self._allowed_approval_prefixes: set[str] = set()
         self.plan_mode: bool = False
         self.tasks: List[Dict[str, str]] = []
         self.session_id: Optional[str] = session_id
@@ -1228,6 +1315,9 @@ class AgentSession:
         """Return a prompt reason if the active `--approval` mode requires confirmation for this in-workspace call."""
         if self.approval == "workspace":
             return None
+        pref = approval_prefix_key(fn_name, raw_args)
+        if pref is not None and pref[0] in self._allowed_approval_prefixes:
+            return None
         try:
             a = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else {})
         except Exception:
@@ -1251,15 +1341,24 @@ class AgentSession:
             return f"{fn_name} on {', '.join(targets) or 'file'}"
         return None
 
-    def _confirm_approval(self, reason: str) -> bool:
+    def _confirm_approval(self, reason: str, prefix_info: Optional[Tuple[str, str]] = None) -> bool:
         if self.confirm is None:
             return False
-        ans = self.confirm(f"Approval ({self.approval}): {reason}. Allow? [y/N/a=always] ")
+        if prefix_info is not None:
+            pkey, plabel = prefix_info
+            prompt = f"Approval ({self.approval}): {reason}. Allow? [y/N/p=always '{plabel}'/a=all] "
+        else:
+            pkey = None
+            prompt = f"Approval ({self.approval}): {reason}. Allow? [y/N/a=always] "
+        ans = self.confirm(prompt)
         if ans is None:
             raise KeyboardInterrupt
         ans = (ans or "").strip().lower()
         if ans in ("a", "always"):
             self.approval = "workspace"
+            return True
+        if pkey is not None and ans in ("p", "prefix"):
+            self._allowed_approval_prefixes.add(pkey)
             return True
         return ans in ("y", "yes")
 
@@ -1375,6 +1474,25 @@ class AgentSession:
                     p.unlink()
                     restored.append(f"removed created file {self._display_path(p)}")
         return restored
+
+    def list_undo_checkpoints(self) -> List[Dict[str, Any]]:
+        """Describe every revertible file checkpoint currently on the undo stack (newest first)."""
+        out: List[Dict[str, Any]] = []
+        total = len(self._undo_stack)
+        for idx, changes in enumerate(reversed(self._undo_stack), start=1):
+            files: List[str] = []
+            for ch in changes:
+                tool = ch.get("tool")
+                if tool == "move_file":
+                    files.append(f"moved {self._display_path(ch['src'])} -> {self._display_path(ch['dst'])}")
+                else:
+                    disp = self._display_path(ch["path"])
+                    action = "modified" if ch.get("existed") else "created"
+                    if tool == "delete_file":
+                        action = "deleted"
+                    files.append(f"{action} {disp}")
+            out.append({"step": total - idx + 1, "files": files})
+        return out
 
     def undo_last(self) -> List[str]:
         """Revert the file modifications recorded in the most recent turn. Returns human-readable descriptions."""
@@ -1882,15 +2000,41 @@ class AgentSession:
             ratio = 3.0
         return int(chars / ratio) + self._schema_tokens
 
+    def _tool_call_label_map(self) -> Dict[str, str]:
+        labels: Dict[str, str] = {}
+        for m in self.messages:
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                for tc in m.get("tool_calls") or []:
+                    tc_id = tc.get("id")
+                    fn = tc.get("function") or {}
+                    if tc_id and fn.get("name"):
+                        labels[str(tc_id)] = _summarize_tool_call(str(fn["name"]), fn.get("arguments"))
+        return labels
+
     def _trim_old_tool_outputs(self, keep_last: int = 2) -> bool:
-        """Shorten the oldest tool outputs (all but the last few). False when nothing is left to shorten."""
-        idx = [i for i, m in enumerate(self.messages)
-               if m.get("role") == "tool" and len(str(m.get("content") or "")) > self.SHORT_TOOL_CHARS + 120]
+        """Shorten the oldest tool outputs (all but the last few), keeping tool identity + head & tail."""
+        idx = [
+            i for i, m in enumerate(self.messages)
+            if m.get("role") == "tool"
+            and len(str(m.get("content") or "")) > self.SHORT_TOOL_CHARS + 120
+            and not str(m.get("content") or "").endswith(self.TRIMMED_NOTE)
+        ]
         if len(idx) <= keep_last:
             return False
+        labels = self._tool_call_label_map()
+        head_n = self.SHORT_TOOL_CHARS // 2
+        tail_n = self.SHORT_TOOL_CHARS - head_n
         for i in idx[: max(1, (len(idx) - keep_last + 1) // 2)]:
-            c = str(self.messages[i].get("content") or "")
-            self.messages[i] = dict(self.messages[i], content=c[: self.SHORT_TOOL_CHARS] + "\n" + self.TRIMMED_NOTE)
+            m = self.messages[i]
+            c = str(m.get("content") or "")
+            tc_lbl = labels.get(str(m.get("tool_call_id") or "")) or str(m.get("name") or "tool")
+            omitted = max(0, len(c) - (head_n + tail_n))
+            trimmed_body = (
+                f"[trimmed {tc_lbl} — {omitted:,} chars omitted]\n"
+                f"{c[:head_n]}\n...\n{c[-tail_n:]}\n"
+                f"{self.TRIMMED_NOTE}"
+            )
+            self.messages[i] = dict(m, content=trimmed_body)
         return True
 
     def _drop_oldest_turn(self) -> bool:
@@ -2064,7 +2208,13 @@ class AgentSession:
             user_content = expanded_text
         self.messages.append({"role": "user", "content": user_content})
         try:
-            return self._run_turn(interactive=interactive, out_stream=out_stream, err_stream=err_stream, msg_start=n_before)
+            return self._run_turn(
+                interactive=interactive,
+                out_stream=out_stream,
+                err_stream=err_stream,
+                msg_start=n_before,
+                raw_prompt=user_text,
+            )
         except KeyboardInterrupt:
             self._close_interrupted_turn(n_before)
             raise
@@ -2079,7 +2229,15 @@ class AgentSession:
                 self.messages.append({"role": "assistant", "content": f"(Stopped by an error before finishing: {exc})"})
             raise
 
-    def _run_turn(self, *, interactive: bool, out_stream, err_stream, msg_start: Optional[int] = None) -> Dict[str, Any]:
+    def _run_turn(
+        self,
+        *,
+        interactive: bool,
+        out_stream,
+        err_stream,
+        msg_start: Optional[int] = None,
+        raw_prompt: Optional[str] = None,
+    ) -> Dict[str, Any]:
         out = out_stream or sys.stdout
         err = err_stream or sys.stderr
         color = _use_color(out)
@@ -2108,7 +2266,11 @@ class AgentSession:
             if turn_changes:
                 self._undo_stack.append(turn_changes)
             if len(self.messages) > start_idx:
-                self._turn_history.append({"msg_start": start_idx, "changes": turn_changes})
+                self._turn_history.append({
+                    "msg_start": start_idx,
+                    "changes": turn_changes,
+                    "prompt": raw_prompt,
+                })
 
     def _run_turn_loop(
         self,
@@ -2480,7 +2642,9 @@ class AgentSession:
                                 approval_reason = self._approval_reason(fn_name, fn_args)
                                 if approval_reason:
                                     _maybe_show_pre_diff()
-                                if approval_reason and not self._confirm_approval(approval_reason):
+                                if approval_reason and not self._confirm_approval(
+                                    approval_reason, approval_prefix_key(fn_name, fn_args)
+                                ):
                                     tool_out = json.dumps({
                                         "error": f"not allowed by --approval {self.approval}: {approval_reason}. "
                                                  "Ask the user to approve or run with --approval workspace."
@@ -2563,10 +2727,13 @@ HELP_TEXT = (
     "  /plan [on|off|text] Toggle read-only Plan Mode (or plan a task immediately)\n"
     "  /go [note]          Exit Plan Mode and execute the agreed plan\n"
     "  /tasks [clear]      Show or clear the session's live task checklist\n"
-    "  /undo               Revert file changes from the last turn\n"
+    "  /undo [--list]      Revert file changes from the last turn (or preview checkpoints)\n"
     "  /rewind [N]         Roll back conversation history & file changes by N turns\n"
+    "  /retry [effort]     Rewind the last turn and re-run it (optionally with new effort)\n"
     "  /fork [name]        Branch this conversation into a new saved session\n"
-    "  /review [ref]       Review current git diff (or diff against <ref>)\n"
+    "  /test [cmd]         Run project tests (auto-detected or test_cmd) with optional auto-fix\n"
+    "  /ask <prof> [q]     Get a second opinion from another profile without switching\n"
+    "  /review [--staged|r] Review git diff (working tree, --staged, or against <ref>)\n"
     "  /commit             Draft a commit message from git diff and commit after confirmation\n"
     "  /ps                 List managed background processes\n"
     "  /kill <id|all>      Stop a managed background process (or all)\n"
@@ -2578,7 +2745,7 @@ HELP_TEXT = (
     "  /compact [focus]    Summarize older turns with the model to free context space\n"
     "  /save [name]        Save the current session (optionally with a name)\n"
     "  /resume <id|name>   Load a previously saved session\n"
-    "  /sessions [all]     List saved sessions (current folder, or all folders)\n"
+    "  /sessions [all|search q] List or search saved sessions\n"
     "  /export [path.md]   Export this session transcript to a Markdown file\n"
     "  /status             Query server health and KV cache telemetry\n"
     "  /unload             Unload the model from GPU / stop the local server\n"
@@ -2636,6 +2803,7 @@ def run_agent_session(
     theme: str = "default",
     hook_runner: Optional[HookRunner] = None,
     on_unload: Optional[Callable[[ColliderClient], str]] = None,
+    test_cmd: Optional[str] = None,
     bell_after_s: float = 15.0,
     max_steps: int = 50,
 ) -> int:
@@ -2786,6 +2954,7 @@ def run_agent_session(
     arg_providers = {
         "/resume": _resume_provider,
         "/profile": _profile_provider,
+        "/ask": _profile_provider,
         "/model": _model_provider,
         "/theme": _theme_provider,
         "/kill": _kill_provider,
@@ -3242,6 +3411,16 @@ def run_agent_session(
                         print(_c(RED, f"✗ Could not fork session: {exc}", color))
                     continue
                 if cmd == "/undo":
+                    if len(parts) >= 2 and parts[1].lower() in ("--list", "list", "-l"):
+                        cps = session.list_undo_checkpoints()
+                        if not cps:
+                            print("  No undo checkpoints recorded in this session.")
+                        else:
+                            print(f"\nUndo checkpoints ({len(cps)}, newest first):")
+                            for cp in cps:
+                                print(f"  #{cp['step']}: {', '.join(cp['files'])}")
+                            print()
+                        continue
                     restored = session.undo_last()
                     if not restored:
                         print(_c(YELLOW, "Nothing to undo in this session.", color))
@@ -3249,6 +3428,69 @@ def run_agent_session(
                         print(_c(GREEN, "✓ Reverted last turn's file changes:", color))
                         for item in restored:
                             print(f"  - {item}")
+                    continue
+                if cmd == "/ask":
+                    rest_ask = text[len("/ask"):].strip()
+                    if not rest_ask:
+                        avail = ", ".join(sorted(profs)) or "none"
+                        print(f"Usage: /ask <profile> [question]  (available profiles: {avail})")
+                        continue
+                    ask_parts = rest_ask.split(None, 1)
+                    target_prof = ask_parts[0]
+                    ask_q = ask_parts[1].strip() if len(ask_parts) > 1 else ""
+                    if target_prof not in profs:
+                        avail = ", ".join(sorted(profs)) or "none"
+                        print(_c(RED, f"✗ Unknown profile {target_prof!r}. Available: {avail}", color))
+                        continue
+                    pcfg = profs[target_prof]
+                    alt_base = str(pcfg.get("base_url") or session.client.base_url)
+                    alt_key = str(pcfg.get("api_key") or session.client.api_key)
+                    alt_model = str(pcfg.get("model") or session.client.model)
+                    alt_effort = normalize_effort(pcfg.get("effort")) or "none"
+                    last_assistant = next(
+                        (str(m.get("content") or "") for m in reversed(session.messages) if m.get("role") == "assistant" and m.get("content")),
+                        "",
+                    )
+                    if last_assistant and not ask_q:
+                        ask_user_msg = (
+                            "Review the assistant response below carefully for bugs, inaccuracies, missed edge cases, "
+                            f"or better alternatives. Be concise and direct:\n\n{last_assistant}"
+                        )
+                    elif last_assistant and ask_q:
+                        ask_user_msg = f"{ask_q}\n\nContext (last assistant response):\n{last_assistant}"
+                    elif ask_q:
+                        ask_user_msg = ask_q
+                    else:
+                        diff_txt, lbl_err = gather_git_diff(session.cwd, ref="--staged")
+                        if diff_txt is None:
+                            print(_c(YELLOW, "No assistant reply yet — pass a question: /ask <profile> <question>", color))
+                            continue
+                        ask_user_msg = f"Review this {lbl_err} concisely:\n\n```diff\n{diff_txt}\n```"
+                    alt_client = ColliderClient(base_url=alt_base, api_key=alt_key, model=alt_model)
+                    try:
+                        print(
+                            f"\n{session.theme.style(session.theme.accent, f'◆ Second opinion ({target_prof} · {alt_model})', color)}"
+                        )
+                        alt_md = MarkdownStreamer(sys.stdout.write, enabled=(not session.raw_output and color), theme=session.theme)
+                        alt_res = alt_client.stream_chat_completion(
+                            messages=[
+                                {"role": "system", "content": "You are a concise, critical technical reviewer providing a second opinion."},
+                                {"role": "user", "content": ask_user_msg},
+                            ],
+                            tools=None,
+                            effort=alt_effort,
+                            temperature=0.3,
+                            max_tokens=2048,
+                            on_content=lambda chunk: alt_md.feed(chunk),
+                        )
+                        alt_md.flush()
+                        if alt_res.get("content") and not str(alt_res["content"]).endswith("\n"):
+                            sys.stdout.write("\n")
+                        sys.stdout.flush()
+                    except Exception as exc:
+                        print(_c(RED, f"✗ Second opinion failed ({target_prof} @ {alt_base}): {exc}", color))
+                    finally:
+                        alt_client.close()
                     continue
                 if cmd == "/context":
                     print(session.format_context_status(color=color))
@@ -3299,6 +3541,26 @@ def run_agent_session(
                         print(_c(RED, f"✗ {exc}", color))
                     continue
                 if cmd == "/sessions":
+                    if len(parts) >= 2 and parts[1].lower() == "search":
+                        q_str = text.split(None, 2)[2].strip() if len(parts) >= 3 else ""
+                        if not q_str:
+                            print("Usage: /sessions search <keyword>")
+                            continue
+                        hits = search_sessions(q_str, cwd=session.cwd, limit=20)
+                        scope_lbl = session.cwd
+                        if not hits:
+                            hits = search_sessions(q_str, cwd=None, limit=20)
+                            scope_lbl = "all workspaces"
+                        if not hits:
+                            print(f"  No saved sessions matching {q_str!r}.")
+                        else:
+                            print(f"\nSessions matching {q_str!r} ({scope_lbl}):")
+                            for r in hits:
+                                tag = f" [{r['name']}]" if r.get("name") else ""
+                                ts = (r.get("updated_at") or "").replace("T", " ").rstrip("Z")
+                                print(f"  - {r['id']}{tag}  ({r['turns']} turns, {ts})  {r['snippet']}")
+                            print()
+                        continue
                     show_all = len(parts) >= 2 and parts[1].lower() == "all"
                     rows = list_sessions(cwd=None if show_all else session.cwd, limit=20)
                     if not rows:
@@ -3375,6 +3637,67 @@ def run_agent_session(
                     text = cobj.render(arg_tail)
                     if interactive:
                         print(_c(DIM, f"  [template /{cobj.name} ({cobj.source})]", color))
+                elif cmd == "/retry":
+                    if not session._turn_history or not session._turn_history[-1].get("prompt"):
+                        print(_c(YELLOW, "No previous turn to retry.", color))
+                        continue
+                    retry_arg = parts[1] if len(parts) >= 2 else None
+                    if retry_arg:
+                        new_eff = normalize_effort(retry_arg)
+                        if not new_eff:
+                            print(_c(RED, f"✗ Invalid effort {retry_arg!r} (use: none|low|medium|high|xhigh)", color))
+                            continue
+                        session.effort = new_eff
+                    prev_prompt = str(session._turn_history[-1]["prompt"])
+                    rw = session.rewind(1)
+                    eff_note = f" (effort={session.effort})" if retry_arg else ""
+                    rev_note = f"; reverted {len(rw['restored_files'])} file change(s)" if rw["restored_files"] else ""
+                    if interactive:
+                        print(_c(DIM, f"  [retrying last turn{eff_note}{rev_note}]", color))
+                    text = prev_prompt
+                elif cmd == "/test":
+                    custom_tcmd = text[len("/test"):].strip() or None
+                    resolved_cmd = detect_test_command(session.cwd, custom_tcmd or test_cmd)
+                    if not resolved_cmd:
+                        print(_c(YELLOW, "No test command detected. Pass one explicitly (`/test pytest`) or set `\"test_cmd\"` in .collider.json.", color))
+                        continue
+                    print(_c(DIM, f"  Running tests: {resolved_cmd}", color), flush=True)
+                    tail_prev = _ShellTailPreview(
+                        sys.stderr,
+                        _c(DIM, f"  ⚙ {resolved_cmd}", _use_color(sys.stderr)),
+                        enabled=bool(interactive and _use_color(sys.stderr)),
+                    )
+                    t0_test = time.perf_counter()
+                    try:
+                        res_t = run_shell_command(
+                            resolved_cmd,
+                            session.cwd,
+                            timeout_s=180,
+                            on_output=(tail_prev.push if interactive and _use_color(sys.stderr) else None),
+                        )
+                    finally:
+                        tail_prev.clear()
+                    elapsed_t = time.perf_counter() - t0_test
+                    rc_t = res_t.get("exit_code")
+                    out_t = (res_t.get("stdout") or "") + (("\n" + res_t["stderr"]) if res_t.get("stderr") else "")
+                    out_t = out_t.strip()
+                    if rc_t == 0:
+                        print(_c(GREEN, f"✓ Tests passed (`{resolved_cmd}` in {elapsed_t:.1f}s).", color))
+                        continue
+                    print(_c(RED, f"✗ Tests failed (exit {rc_t}, {elapsed_t:.1f}s): `{resolved_cmd}`", color))
+                    if out_t:
+                        tail_lines = out_t.splitlines()[-25:]
+                        print("\n".join(f"  {ln}" for ln in tail_lines))
+                    ans_fix = session.confirm("Send failure output to model to fix? [y/N] ") if session.confirm else "n"
+                    if (ans_fix or "").strip().lower() in ("y", "yes"):
+                        snippet_t = out_t[-12000:] if len(out_t) > 12000 else out_t
+                        text = (
+                            f"The test command `{resolved_cmd}` failed (exit code {rc_t}). "
+                            f"Diagnose the root cause, fix it cleanly, and re-run `{resolved_cmd}` to verify:\n\n"
+                            f"```\n{snippet_t}\n```"
+                        )
+                    else:
+                        continue
                 elif cmd == "/review":
                     ref_arg = text[len("/review"):].strip() or None
                     diff_txt, label_or_err = gather_git_diff(session.cwd, ref=ref_arg)

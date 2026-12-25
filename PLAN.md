@@ -302,6 +302,45 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 
 ---
 
+### Phase 12 — Live-Tested Polish: Tool Steering, Scoped Approvals, Smart Trimming & `/retry`
+
+**Goal:** Eliminate friction observed in real-world 8 GB GPU sessions: steer models toward native file tools, allow per-command-prefix session approvals without disabling all safety prompts, keep head+tail summaries when trimming old tool outputs, and add `/retry [effort]`.
+
+#### Deliverables
+1. **Native Tool Steering (`agent.py`)**
+   - Concise, static system-prompt guidance preferring `read_file`/`edit_file`/`write_file`/`glob_files`/`search_files` over shell `cat`/`sed`/`python` file-editing one-liners for cleaner diffs and `/undo` checkpointing.
+2. **Per-Prefix Session Approval Allowlist (`agent.py`)**
+   - Upgrade `[y/N/a=always]` to `[y/N/p=always '<prefix>'/a=all]` for single (unchained) commands and write tools so users can allow safe repeated prefixes (e.g., `git add`, `npm test`) for the session while still gating `git reset`/`rm`.
+3. **Head+Tail Smart Tool Output Trimming (`agent.py`)**
+   - Preserve tool/target identity plus both head and tail snippets when trimming older tool outputs so test `PASS`/`FAIL` summaries and file paths survive context compaction.
+4. **Clean Turn Retry (`/retry [effort]`) (`agent.py`, `prompt.py`)**
+   - Rewind the last turn (messages + file edits), optionally switch reasoning effort, and immediately re-run the prompt cleanly.
+
+#### Verification
+- Unit tests for prefix-scoped approval allowlists (allowing matching commands, still prompting on chained or different commands), head+tail trimmed tool outputs with tool identity headers, and `/retry [effort]` rollback + re-execution.
+
+---
+
+### Phase 13 — Project Test Loop, Cross-Profile Second Opinions & Session Search
+
+**Goal:** Add one-keystroke test-and-fix loops, zero-context-switch second opinions across configured profiles, staged-only code reviews, checkpoint inspection, and full-text saved-session search.
+
+#### Deliverables
+1. **Project Test Loop (`/test [cmd]` & `"test_cmd"` config) (`config.py`, `cli.py`, `agent.py`, `prompt.py`)**
+   - Auto-detects `npm test`, `pytest`, `unittest`, `cargo test`, `go test`, or `make test` (overridable via `"test_cmd"` in `.collider.json` / `config.json`).
+   - Runs with live rolling output preview; on failure, offers `[Send failure output to model to fix? y/N]`.
+2. **Cross-Profile Second Opinion (`/ask <profile> [question]`) & `/review --staged` (`agent.py`, `prompt.py`)**
+   - Queries another configured backend profile (with live profile dropdown) against the last assistant reply (or staged diff) without altering the active session.
+   - Extends `/review` to support `/review --staged` (`git diff --cached`).
+3. **Checkpoint Inspection (`/undo --list`) & Session Search (`/sessions search <query>`) (`sessions.py`, `agent.py`, `prompt.py`)**
+   - `/undo --list` previews revertible file checkpoints without mutating disk.
+   - `/sessions search <query>` searches saved session names and message text with matched snippets.
+
+#### Verification
+- Unit tests for `detect_test_command`, `/test` pass + failure-to-fix loop, `/ask <profile>` against a secondary mocked server, `/review --staged`, `/undo --list`, and `search_sessions` / `/sessions search`.
+
+---
+
 ## 4. Progress Tracking
 
 - [x] **Phase 1:** Coding Tools, Diffs, Safety & Bug Fixes
@@ -315,3 +354,5 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 - [x] **Phase 9:** Pre-Apply Diff Approval, Background Processes & TUI Polish
 - [x] **Phase 10:** Plan Mode, Checklists, `/rewind` & `/fork`, and Subagent Delegation
 - [x] **Phase 11:** Lifecycle Hooks, Zero-Key `web_search` & `/stats` Telemetry
+- [x] **Phase 12:** Live-Tested Polish: Tool Steering, Scoped Approvals, Smart Trimming & `/retry`
+- [x] **Phase 13:** Project Test Loop, Cross-Profile Second Opinions & Session Search

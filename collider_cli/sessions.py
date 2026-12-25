@@ -174,6 +174,61 @@ def latest_session(cwd: Optional[str] = None) -> Optional[Dict[str, Any]]:
     return _read_session_file(Path(rows[0]["path"]))
 
 
+def search_sessions(query: str, *, cwd: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+    """Case-insensitive substring search across saved session names, IDs, and message text."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    q_low = q.lower()
+    sdir = sessions_dir()
+    if not sdir.is_dir():
+        return []
+    want_cwd = os.path.realpath(cwd) if cwd else None
+    matches: List[Dict[str, Any]] = []
+    for p in sdir.glob("*.json"):
+        data = _read_session_file(p)
+        if data is None:
+            continue
+        rec_cwd = str(data.get("cwd") or "")
+        if want_cwd and rec_cwd and os.path.realpath(rec_cwd) != want_cwd:
+            continue
+        msgs = data.get("messages") or []
+        snippet = ""
+        name_s = str(data.get("name") or "")
+        id_s = str(data.get("id") or p.stem)
+        if q_low in name_s.lower() or q_low in id_s.lower():
+            snippet = _first_user_preview(msgs)
+        else:
+            for m in msgs:
+                if not isinstance(m, dict) or m.get("role") == "system":
+                    continue
+                txt = " ".join(_content_to_text(m.get("content")).split())
+                pos = txt.lower().find(q_low)
+                if pos != -1:
+                    start = max(0, pos - 28)
+                    end = min(len(txt), pos + len(q) + 52)
+                    prefix = "…" if start > 0 else ""
+                    suffix = "…" if end < len(txt) else ""
+                    snippet = f"{prefix}{txt[start:end]}{suffix}"
+                    break
+        if not snippet:
+            continue
+        matches.append(
+            {
+                "id": id_s,
+                "name": data.get("name"),
+                "cwd": rec_cwd,
+                "model": data.get("model"),
+                "updated_at": str(data.get("updated_at") or ""),
+                "turns": _turn_count(msgs),
+                "snippet": snippet,
+                "path": str(p),
+            }
+        )
+    matches.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
+    return matches[: max(1, int(limit))]
+
+
 def load_session(ref: str, *, cwd: Optional[str] = None) -> Dict[str, Any]:
     """Load a saved session by exact id, unique id prefix, or name."""
     key = (ref or "").strip()

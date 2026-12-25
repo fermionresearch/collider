@@ -528,6 +528,8 @@ def _apply_config(
     if "search_url" in cfg and isinstance(cfg["search_url"], str) and cfg["search_url"].strip():
         if not os.environ.get("COLLIDER_SEARCH_URL"):
             os.environ["COLLIDER_SEARCH_URL"] = cfg["search_url"].strip()
+    if "test_cmd" in cfg and isinstance(cfg["test_cmd"], str) and cfg["test_cmd"].strip():
+        args.test_cmd = cfg["test_cmd"].strip()
     if "bell_after_s" in cfg and isinstance(cfg["bell_after_s"], (int, float)) and cfg["bell_after_s"] >= 0 and can_set("bell_after_s"):
         args.bell_after_s = float(cfg["bell_after_s"])
     if "all_tools" in cfg and isinstance(cfg["all_tools"], bool) and can_set("all_tools"):
@@ -643,6 +645,7 @@ def _cmd_run(args) -> int:
             theme=str(getattr(args, "theme", "default") or "default"),
             hook_runner=hooks,
             on_unload=_on_unload,
+            test_cmd=getattr(args, "test_cmd", None),
             bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
         )
