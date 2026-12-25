@@ -5,6 +5,7 @@ import os
 import select
 import shutil
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -228,6 +229,48 @@ def install_readline_completer(rl_mod, cwd_fn) -> None:
         pass
 
 
+def _char_width(ch: str) -> int:
+    if not ch or unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _layout_input(prompt_vis_len: int, buf: str, cursor: int, width: int) -> Tuple[List[str], int, int, int]:
+    """Split `buf` into terminal-width visual rows and compute `(rows, end_row, cursor_row, cursor_col)`.
+
+    Explicitly starting a new row whenever column reaches `width` avoids VT100 deferred-wrap
+    ambiguity across terminal emulators when redrawing wrapped prompts.
+    """
+    w = max(8, int(width))
+    rows: List[str] = [""]
+    row = 0
+    col = min(prompt_vis_len, w - 1)
+    cursor_row = 0
+    cursor_col = col
+    cursor_clamped = max(0, min(cursor, len(buf)))
+
+    for idx, ch in enumerate(buf):
+        cw = _char_width(ch)
+        if col + cw > w and col > 0:
+            rows.append("")
+            row += 1
+            col = 0
+        if idx == cursor_clamped:
+            cursor_row, cursor_col = row, col
+        rows[row] += ch
+        col += cw
+        if col >= w:
+            rows.append("")
+            row += 1
+            col = 0
+
+    if cursor_clamped == len(buf):
+        cursor_row, cursor_col = row, col
+
+    end_row = len(rows) - 1
+    return rows, end_row, cursor_row, cursor_col
+
+
 def supports_live_prompt() -> bool:
     """True when POSIX termios raw-mode live popup prompt can be used safely."""
     if os.name != "posix":
@@ -343,9 +386,12 @@ class InteractivePrompt:
 
     def _term_width(self) -> int:
         try:
-            return max(40, shutil.get_terminal_size((80, 24)).columns)
+            return max(10, os.get_terminal_size(sys.stdout.fileno()).columns)
         except Exception:
-            return 80
+            try:
+                return max(10, shutil.get_terminal_size((80, 24)).columns)
+            except Exception:
+                return 80
 
     def read_line(self, prompt_symbol: str = "❯") -> str:
         """Read one interactive user prompt (supporting live `/` & `@` popups and multiline)."""
@@ -363,17 +409,21 @@ class InteractivePrompt:
         popup_dismissed = False
         sel_idx = 0
         rendered_popup_lines = 0
+        prev_cursor_row = 0
         prompt_prefix = f"{self._c(BOLD, prompt_symbol)} "
-        prompt_vis_len = len(prompt_symbol) + 1
+        prompt_vis_len = sum(_char_width(c) for c in prompt_symbol) + 1
 
-        def clear_popup() -> None:
-            nonlocal rendered_popup_lines
-            if rendered_popup_lines > 0:
-                out.write("\r\033[J")
-                rendered_popup_lines = 0
+        def clear_render() -> None:
+            """Return cursor to row 0 of the prompt and clear all wrapped input and popup rows."""
+            nonlocal rendered_popup_lines, prev_cursor_row
+            if prev_cursor_row > 0:
+                out.write(f"\033[{prev_cursor_row}A")
+            out.write("\r\033[J")
+            rendered_popup_lines = 0
+            prev_cursor_row = 0
 
         def render() -> Tuple[str, List[CompletionItem]]:
-            nonlocal sel_idx, rendered_popup_lines
+            nonlocal sel_idx, rendered_popup_lines, prev_cursor_row
             width = self._term_width()
             kind, items = ("", []) if popup_dismissed else get_completions(buf, cursor, self.cwd_fn())
             if items:
@@ -381,11 +431,16 @@ class InteractivePrompt:
             else:
                 sel_idx = 0
 
-            # Redraw current input line and clear everything below it
-            out.write("\r\033[2K" + prompt_prefix + buf + "\033[J")
+            # Return to row 0 of the prompt and clear previous wrapped rows + popup
+            if prev_cursor_row > 0:
+                out.write(f"\033[{prev_cursor_row}A")
+            out.write("\r\033[J")
+
+            rows, end_row, cursor_row, cursor_col = _layout_input(prompt_vis_len, buf, cursor, width)
+            out.write(prompt_prefix + "\r\n".join(rows))
 
             rendered_popup_lines = 0
-            if items and (prompt_vis_len + len(buf) < width - 2):
+            if items:
                 max_rows = self.MAX_POPUP_ROWS
                 start = 0
                 if sel_idx >= max_rows:
@@ -398,9 +453,6 @@ class InteractivePrompt:
                     marker = "▸ " if is_sel else "  "
                     lbl = f"{it.label:22s}"
                     desc = it.description
-                    row_plain = f"  {marker}{lbl} {desc}".rstrip()
-                    if len(row_plain) > width - 1:
-                        row_plain = row_plain[: width - 4] + "..."
                     if is_sel:
                         row = "  " + self._c(CYAN if self.color else "", marker + lbl) + (
                             " " + self._c(BOLD, desc[: max(0, width - len(lbl) - 6)]) if desc else ""
@@ -412,14 +464,15 @@ class InteractivePrompt:
                 footer = f"  ({extra} more) · {hint}" if extra > 0 else f"  {hint}"
                 lines_to_draw.append(self._c(DIM, footer[: width - 1]))
                 for ln in lines_to_draw:
-                    out.write("\n\r\033[2K" + ln)
+                    out.write("\r\n\033[2K" + ln)
                 rendered_popup_lines = len(lines_to_draw)
-                # Move cursor back up to the input line
-                out.write(f"\033[{rendered_popup_lines}A")
 
-            # Position cursor accurately on the single-line prompt
-            col = prompt_vis_len + cursor
-            out.write(f"\r\033[{col}C" if col > 0 else "\r")
+            # Move cursor from bottom (end_row + rendered_popup_lines) back to (cursor_row, cursor_col)
+            up_rows = rendered_popup_lines + (end_row - cursor_row)
+            if up_rows > 0:
+                out.write(f"\033[{up_rows}A")
+            out.write(f"\r\033[{cursor_col}C" if cursor_col > 0 else "\r")
+            prev_cursor_row = cursor_row
             out.flush()
             return kind, items
 
@@ -439,21 +492,19 @@ class InteractivePrompt:
                 key = self._read_key(fd)
 
                 if key == "EOF":
-                    clear_popup()
-                    out.write("\r\033[2K" + prompt_prefix + buf + "\n")
+                    clear_render()
+                    out.write(prompt_prefix + buf + "\n")
                     out.flush()
                     raise EOFError
 
                 if key == "\x03":  # Ctrl-C
-                    clear_popup()
-                    out.write("\r\033[J")
+                    clear_render()
                     out.flush()
                     raise KeyboardInterrupt
 
                 if key == "\x04":  # Ctrl-D
                     if not buf:
-                        clear_popup()
-                        out.write("\r\033[J")
+                        clear_render()
                         out.flush()
                         raise EOFError
                     if cursor < len(buf):
@@ -477,8 +528,8 @@ class InteractivePrompt:
                             pasted.append(chunk)
                         joined = "".join(pasted[1:]).replace("\r\n", "\n").replace("\r", "\n")
                         full_text = buf + "\n" + joined.rstrip("\n")
-                        clear_popup()
-                        out.write("\r\033[2K" + prompt_prefix + f"[pasted {len(full_text.splitlines())} lines]\n")
+                        clear_render()
+                        out.write(prompt_prefix + f"[pasted {len(full_text.splitlines())} lines]\n")
                         out.flush()
                         return full_text
 
@@ -491,16 +542,16 @@ class InteractivePrompt:
                             # If user already typed exact command + args, submit as-is; otherwise accept highlighted item
                             if chosen.submit_on_enter:
                                 apply_item(chosen)
-                                clear_popup()
-                                out.write("\r\033[2K" + prompt_prefix + buf + "\n")
+                                clear_render()
+                                out.write(prompt_prefix + buf + "\n")
                                 out.flush()
                                 self.add_history(buf)
                                 return buf
                             apply_item(chosen)
                             continue
 
-                    clear_popup()
-                    out.write("\r\033[2K" + prompt_prefix + buf + "\n")
+                    clear_render()
+                    out.write(prompt_prefix + buf + "\n")
                     out.flush()
                     if buf.strip():
                         self.add_history(buf)
@@ -593,8 +644,7 @@ class InteractivePrompt:
                     sel_idx = 0
                     continue
         except KeyboardInterrupt:
-            clear_popup()
-            out.write("\r\033[J")
+            clear_render()
             out.flush()
             raise
         finally:

@@ -24,7 +24,7 @@ from collider_cli.agent import (
 from collider_cli.cli import build_parser
 from collider_cli.client import ColliderClient
 from collider_cli.markdown import MarkdownStreamer
-from collider_cli.prompt import SLASH_COMMANDS, get_completions
+from collider_cli.prompt import SLASH_COMMANDS, _layout_input, get_completions
 
 from test_agent_cli import ScriptedServer, _registry, _session
 
@@ -76,6 +76,27 @@ class TestPromptCompletions(unittest.TestCase):
             kind2, items2 = get_completions("check @main", 11, td)
             self.assertEqual(kind2, "file")
             self.assertEqual(items2[0].insert, "@src/main.py ")
+
+    def test_wrapped_input_layout_exact_rows_and_cursor(self):
+        # width=10, prompt_vis_len=2 ("❯ ") -> 8 chars fit on row 0
+        rows, end_row, crow, ccol = _layout_input(2, "1234567", 7, 10)
+        self.assertEqual((rows, end_row, crow, ccol), (["1234567"], 0, 0, 9))
+
+        # Exactly filling row 0 advances cleanly onto row 1 col 0
+        rows, end_row, crow, ccol = _layout_input(2, "12345678", 8, 10)
+        self.assertEqual((rows, end_row, crow, ccol), (["12345678", ""], 1, 1, 0))
+
+        # Multi-row wrap with cursor in the middle of row 0 vs row 1 vs row 2
+        text = "12345678" + "abcdefghij" + "XYZ"
+        rows, end_row, crow, ccol = _layout_input(2, text, len(text), 10)
+        self.assertEqual(rows, ["12345678", "abcdefghij", "XYZ"])
+        self.assertEqual((end_row, crow, ccol), (2, 2, 3))
+
+        _, end_row2, crow2, ccol2 = _layout_input(2, text, 3, 10)
+        self.assertEqual((end_row2, crow2, ccol2), (2, 0, 5))
+
+        _, end_row3, crow3, ccol3 = _layout_input(2, text, 10, 10)
+        self.assertEqual((end_row3, crow3, ccol3), (2, 1, 2))
 
 
 class TestFileMentions(unittest.TestCase):
