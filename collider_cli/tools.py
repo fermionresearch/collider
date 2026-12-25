@@ -108,6 +108,10 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._tools: Dict[str, ToolSpec] = {}
         self._refresh_hooks: List[Callable[[], None]] = []
+        self._shell_output_cb: Optional[Callable[[str], None]] = None
+
+    def set_shell_output_callback(self, fn: Optional[Callable[[str], None]]) -> None:
+        self._shell_output_cb = fn
 
     def add_refresh_hook(self, fn: Callable[[], None]) -> None:
         if fn not in self._refresh_hooks:
@@ -425,12 +429,19 @@ def truncate_lines(text: str, limit: int, what: str = "output") -> str:
     return "\n".join(head + [note] + tail)
 
 
-def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: int = MAX_CAPTURE_BYTES) -> Dict[str, Any]:
+def run_shell_command(
+    command: str,
+    workdir: str,
+    timeout_s: float,
+    max_bytes: int = MAX_CAPTURE_BYTES,
+    on_output: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
     """Run a shell command with no stdin, in its own process group.
 
     Output is read as it arrives. Only its start and its end are kept, so a command that prints a lot still finishes
-    normally; a command that prints more than max_bytes on one stream (an endless flood) is stopped. On timeout or
-    Ctrl-C (KeyboardInterrupt) the whole process group is stopped; Ctrl-C is then re-raised.
+    normally; a command that prints more than max_bytes on one stream (an endless flood) is stopped. When `on_output`
+    is provided, each cleaned non-empty line is forwarded live as it arrives. On timeout or Ctrl-C (KeyboardInterrupt)
+    the whole process group is stopped; Ctrl-C is then re-raised.
     """
     import threading
 
@@ -451,15 +462,39 @@ def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: i
     keep_tail = min(KEEP_TAIL_BYTES, max_bytes - keep_head)
     state = {k: {"head": bytearray(), "tail": bytearray(), "total": 0} for k in ("out", "err")}
     flooded = threading.Event()
+    cb_lock = threading.Lock()
+
+    def _emit_line(raw_line: str) -> None:
+        if on_output is None:
+            return
+        cleaned = clean_terminal_text(raw_line).strip()
+        if not cleaned:
+            return
+        with cb_lock:
+            try:
+                on_output(cleaned)
+            except Exception:
+                pass
 
     def _pump(stream, key):
         st = state[key]
+        line_buf = ""
         try:
             while True:
                 chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
                 if not chunk:
                     break
                 st["total"] += len(chunk)
+                if on_output is not None:
+                    line_buf += chunk.decode("utf-8", errors="replace")
+                    if "\n" in line_buf or "\r" in line_buf:
+                        parts = re.split(r"[\r\n]+", line_buf)
+                        line_buf = parts[-1]
+                        for part in parts[:-1]:
+                            _emit_line(part)
+                    elif len(line_buf) > 512:
+                        _emit_line(line_buf[:512])
+                        line_buf = ""
                 room = keep_head - len(st["head"])
                 if room > 0:
                     st["head"].extend(chunk[:room])
@@ -473,6 +508,9 @@ def run_shell_command(command: str, workdir: str, timeout_s: float, max_bytes: i
                     break
         except (OSError, ValueError):
             pass
+        finally:
+            if line_buf:
+                _emit_line(line_buf)
 
     th = [threading.Thread(target=_pump, args=(proc.stdout, "out"), daemon=True),
           threading.Thread(target=_pump, args=(proc.stderr, "err"), daemon=True)]
@@ -888,7 +926,7 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             timeout_s = max(1, min(600, int(args.get("timeout") or 120)))
         except (TypeError, ValueError):
             timeout_s = 120
-        res = run_shell_command(command, workdir, timeout_s)
+        res = run_shell_command(command, workdir, timeout_s, on_output=registry._shell_output_cb)
         out_txt = truncate_lines(clean_terminal_text(res["stdout"]), 10000, "stdout")
         err_txt = truncate_lines(clean_terminal_text(res["stderr"]), 4000, "stderr")
         payload: Dict[str, Any] = {"exit_code": res["exit_code"], "stdout": out_txt, "stderr": err_txt}

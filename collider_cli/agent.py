@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import concurrent.futures
+import datetime
 import difflib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,7 +21,8 @@ from .client import ColliderClient
 from .config import CustomCommand
 from .markdown import MarkdownStreamer
 from .prompt import InteractivePrompt, SlashCommandSpec, install_readline_completer, supports_live_prompt
-from .sessions import history_file, list_sessions, load_session, save_session
+from .sessions import export_session_markdown, history_file, list_sessions, load_session, save_session
+from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
 from .tools import ToolRegistry, _looks_binary
 
 BOLD = "\033[1m"
@@ -478,6 +482,7 @@ def format_unified_diff(
     *,
     color: bool = False,
     max_lines: int = 80,
+    theme: Optional[Theme] = None,
 ) -> str:
     """Format a concise (optionally ANSI-colored) unified diff between before and after text."""
     if before == after:
@@ -496,20 +501,26 @@ def format_unified_diff(
         omitted = len(raw_lines) - max_lines
         raw_lines = raw_lines[:max_lines]
 
+    th = theme
+    hunk_c = th.diff_hunk if th else CYAN
+    add_c = th.diff_add if th else GREEN
+    del_c = th.diff_del if th else RED
+    dim_c = th.muted if th else DIM
+
     out: List[str] = []
     for ln in raw_lines:
         if ln.startswith(("---", "+++")):
             out.append("    " + _c(BOLD, ln, color))
         elif ln.startswith("@@"):
-            out.append("    " + _c(CYAN, ln, color))
+            out.append("    " + _c(hunk_c, ln, color))
         elif ln.startswith("+"):
-            out.append("    " + _c(GREEN, ln, color))
+            out.append("    " + _c(add_c, ln, color))
         elif ln.startswith("-"):
-            out.append("    " + _c(RED, ln, color))
+            out.append("    " + _c(del_c, ln, color))
         else:
-            out.append("    " + _c(DIM, ln, color))
+            out.append("    " + _c(dim_c, ln, color))
     if omitted:
-        out.append("    " + _c(DIM, f"[... {omitted} more diff lines omitted (+{added} / -{removed} total)]", color))
+        out.append("    " + _c(dim_c, f"[... {omitted} more diff lines omitted (+{added} / -{removed} total)]", color))
     return "\n".join(out) + "\n"
 
 
@@ -620,14 +631,15 @@ def expand_file_mentions(text: str, cwd: str) -> Tuple[str, List[str]]:
 
 
 class _Spinner:
-    """Lightweight TTY spinner with live elapsed seconds during prefill waits."""
+    """Lightweight TTY spinner with live elapsed seconds and rainbow shimmer sweep during waits."""
 
     _FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-    def __init__(self, stream, *, enabled: bool = True, label: str = "waiting…"):
+    def __init__(self, stream, *, enabled: bool = True, label: str = "waiting…", theme: Optional[Theme] = None):
         self._stream = stream
         self._enabled = bool(enabled)
         self._label = label
+        self._theme = theme or get_theme("default")
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._drawn = False
@@ -644,20 +656,30 @@ class _Spinner:
             idx = 0
             if self._stop.wait(0.15):
                 return
+            th = self._theme
             while not self._stop.is_set():
                 elapsed = time.perf_counter() - t0
                 frame = self._FRAMES[idx % len(self._FRAMES)]
+                txt = f"{self._label} {elapsed:.1f}s"
+                if th.shimmer_stops and not th.mono:
+                    styled = (
+                        th.style(th.accent, frame, True)
+                        + " "
+                        + shimmer_text(txt, idx, th.shimmer_stops, base_rgb=th.shimmer_base, color=True)
+                    )
+                else:
+                    styled = f"{DIM}{frame} {txt}{RESET}"
                 idx += 1
                 with self._lock:
                     if self._stop.is_set():
                         break
                     try:
-                        self._stream.write(f"\r\033[2K{DIM}  {frame} {self._label} {elapsed:.1f}s{RESET}")
+                        self._stream.write(f"\r\033[2K  {styled}")
                         self._stream.flush()
                         self._drawn = True
                     except Exception:
                         break
-                self._stop.wait(0.1)
+                self._stop.wait(0.08)
 
         self._thread = threading.Thread(target=_loop, name="collider-spinner", daemon=True)
         self._thread.start()
@@ -677,6 +699,166 @@ class _Spinner:
                 except Exception:
                     pass
                 self._drawn = False
+
+
+class _ShellTailPreview:
+    """Compact live rolling tail shown dimmed beneath `⚙ terminal(...)` and collapsed on exit."""
+
+    def __init__(self, stream, header_line: str, *, enabled: bool = True, max_lines: int = 4):
+        self._stream = stream
+        self._header_line = header_line
+        self._enabled = bool(enabled)
+        self._lines: "deque[str]" = deque(maxlen=max(1, int(max_lines)))
+        self._lock = threading.Lock()
+        self._drawn = 0
+        self._last_draw = 0.0
+
+    def _width(self) -> int:
+        try:
+            return max(40, os.get_terminal_size(self._stream.fileno()).columns)
+        except Exception:
+            try:
+                return max(40, shutil.get_terminal_size((80, 24)).columns)
+            except Exception:
+                return 80
+
+    def push(self, line: str) -> None:
+        if not self._enabled or not line:
+            return
+        with self._lock:
+            self._lines.append(line)
+            now = time.monotonic()
+            if self._drawn and (now - self._last_draw) < 0.05:
+                return
+            self._last_draw = now
+            self._render_locked()
+
+    def _render_locked(self) -> None:
+        w = self._width()
+        if self._drawn == 0:
+            self._stream.write("\n")
+        else:
+            if self._drawn > 1:
+                self._stream.write(f"\033[{self._drawn - 1}A")
+            self._stream.write("\r\033[J")
+        rendered: List[str] = []
+        cap = max(20, w - 8)
+        for ln in self._lines:
+            clipped = ln if len(ln) <= cap else ln[: cap - 3] + "..."
+            rendered.append(f"{DIM}    │ {clipped}{RESET}")
+        self._stream.write("\n".join(rendered))
+        self._stream.flush()
+        self._drawn = len(rendered)
+
+    def clear(self) -> None:
+        if not self._enabled:
+            return
+        with self._lock:
+            if self._drawn == 0:
+                return
+            if self._drawn > 1:
+                self._stream.write(f"\033[{self._drawn - 1}A")
+            self._stream.write("\r\033[J")
+            # Return cursor to the `  ⚙ terminal(...)` line so timing stats append cleanly
+            self._stream.write("\033[1A\r\033[2K" + self._header_line)
+            self._stream.flush()
+            self._drawn = 0
+
+
+def git_workspace_summary(cwd: str) -> Optional[Dict[str, Any]]:
+    """Fast read-only git branch & dirty-count summary for `cwd`, or None outside a git repo."""
+    if not shutil.which("git"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-b"],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = proc.stdout.splitlines()
+    if not lines:
+        return None
+    head = lines[0]
+    branch = "HEAD"
+    if head.startswith("## "):
+        raw_b = head[3:].strip()
+        if raw_b.startswith("No commits yet on "):
+            branch = raw_b[len("No commits yet on ") :].strip()
+        else:
+            branch = raw_b.split("...", 1)[0].split(" ", 1)[0].strip() or "HEAD"
+    staged = 0
+    unstaged = 0
+    untracked = 0
+    for ln in lines[1:]:
+        if len(ln) < 2:
+            continue
+        if ln.startswith("??"):
+            untracked += 1
+        else:
+            if ln[0] != " ":
+                staged += 1
+            if ln[1] != " ":
+                unstaged += 1
+    return {
+        "branch": branch,
+        "staged": staged,
+        "unstaged": unstaged,
+        "untracked": untracked,
+        "dirty": staged + unstaged + untracked,
+    }
+
+
+def gather_git_diff(cwd: str, ref: Optional[str] = None, max_chars: int = 32000) -> Tuple[Optional[str], str]:
+    """Collect a bounded git diff for `/review [ref]`. Returns `(diff_text, label)` or `(None, reason)`."""
+    if not shutil.which("git"):
+        return None, "git is not installed."
+    target = (ref or "").strip()
+    if target:
+        cmd = ["git", "diff", target]
+        label = f"git diff {target}"
+    else:
+        cmd = ["git", "diff", "HEAD"]
+        label = "git diff HEAD"
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"could not run git diff ({exc})."
+    if proc.returncode != 0:
+        if not target:
+            # Repo with no commits yet: fall back to staged + unstaged diff
+            try:
+                p1 = subprocess.run(["git", "diff", "--cached"], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
+                p2 = subprocess.run(["git", "diff"], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
+                combined = ((p1.stdout or "") + "\n" + (p2.stdout or "")).strip()
+                if combined:
+                    if len(combined) > max_chars:
+                        combined = combined[:max_chars] + f"\n[... diff truncated at {max_chars} chars ...]"
+                    return combined, "git diff (unborn HEAD)"
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return None, (proc.stderr or "not a git repository or invalid ref").strip()
+    diff = (proc.stdout or "").strip()
+    if not diff:
+        return None, f"No changes to review ({label} is empty)." + ("" if target else " Try `/review HEAD~1`.")
+    if len(diff) > max_chars:
+        diff = diff[:max_chars] + f"\n[... diff truncated at {max_chars} chars ...]"
+    return diff, label
 
 
 def read_multiline_input(first: str, next_line_fn) -> str:
@@ -753,6 +935,7 @@ class AgentSession:
         approval: str = "workspace",
         show_diff: bool = True,
         raw_output: bool = False,
+        theme: str = "default",
         confirm=None,
         context_window: Optional[int] = None,
         session_id: Optional[str] = None,
@@ -779,6 +962,7 @@ class AgentSession:
         self.approval = approval if approval in APPROVAL_CHOICES else "workspace"
         self.show_diff = bool(show_diff)
         self.raw_output = bool(raw_output)
+        self.theme: Theme = get_theme(theme)
         self.confirm = confirm  # callable(question) -> "y" | "a" | "n"; None means not interactive
         self.messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         if initial_messages:
@@ -979,7 +1163,7 @@ class AgentSession:
             return ""
         before_txt = None if before_bytes is None else before_bytes.decode("utf-8", errors="replace")
         after_txt = None if after_bytes is None else after_bytes.decode("utf-8", errors="replace")
-        return format_unified_diff(self._display_path(p), before_txt, after_txt, color=color)
+        return format_unified_diff(self._display_path(p), before_txt, after_txt, color=color, theme=self.theme)
 
     def undo_last(self) -> List[str]:
         """Revert the file modifications recorded in the most recent turn. Returns human-readable descriptions."""
@@ -1090,6 +1274,8 @@ class AgentSession:
             self.show_diff = profile["show_diff"]
         if "raw_output" in profile and isinstance(profile["raw_output"], bool):
             self.raw_output = profile["raw_output"]
+        if "theme" in profile and profile["theme"] in THEME_CHOICES:
+            self.theme = get_theme(str(profile["theme"]))
         if "allow_outside_workspace" in profile and isinstance(profile["allow_outside_workspace"], bool):
             self.allow_outside = profile["allow_outside_workspace"]
 
@@ -1168,9 +1354,14 @@ class AgentSession:
         if ctx:
             pct = min(100.0, max(0.0, float(st["percent_used"] or 0.0)))
             filled = int(round(pct / 5.0))
-            bar = "█" * filled + "·" * (20 - filled)
-            bar_color = RED if pct >= 85 else (YELLOW if pct >= 65 else GREEN)
-            head = f"Context usage: ~{est:,} / {ctx:,} tokens ({pct:.1f}%) [{_c(bar_color, bar, color)}]"
+            if color and self.theme.rule_stops and not self.theme.mono and filled > 0:
+                bar_filled = gradient_text("█" * filled, self.theme.rule_stops, color=True)
+                bar_empty = self.theme.style(self.theme.muted, "·" * (20 - filled), True)
+                bar_str = bar_filled + bar_empty
+            else:
+                bar_color = RED if pct >= 85 else (YELLOW if pct >= 65 else GREEN)
+                bar_str = _c(bar_color, "█" * filled + "·" * (20 - filled), color)
+            head = f"Context usage: ~{est:,} / {ctx:,} tokens ({pct:.1f}%) [{bar_str}]"
         else:
             head = f"Context usage: ~{est:,} tokens (context window size unknown)"
         lines = [
@@ -1516,7 +1707,11 @@ class AgentSession:
             holding = True
 
             if interactive and step == 0:
-                out.write(f"\n{_c(CYAN, f'⚡ {self.client.model}', color)}\n")
+                if color and self.theme.banner_stops and self.theme.framed_prompt:
+                    hdr = gradient_text(f"⚡ {self.client.model}", self.theme.banner_stops, color=True, bold=True)
+                else:
+                    hdr = self.theme.style(self.theme.accent, f"⚡ {self.client.model}", color)
+                out.write(f"\n{hdr}\n")
                 out.flush()
 
             th_out = out if interactive else err
@@ -1525,11 +1720,13 @@ class AgentSession:
             md = MarkdownStreamer(
                 lambda s: out.write(s),
                 enabled=bool(interactive and color and not self.raw_output),
+                theme=self.theme,
             )
             spinner = _Spinner(
                 out,
                 enabled=bool(interactive and color),
-                label="thinking…" if self.effort != "none" else "waiting…",
+                label="Thinking…" if self.effort != "none" else "Waiting…",
+                theme=self.theme,
             )
 
             def on_th(chunk: str):
@@ -1775,7 +1972,20 @@ class AgentSession:
                                     })
                                 else:
                                     snap = self._snapshot_before_write(fn_name, fn_args)
-                                    tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
+                                    tail_preview = None
+                                    if fn_name == "terminal" and interactive and t_color and self.registry is not None:
+                                        tail_preview = _ShellTailPreview(
+                                            t_stream,
+                                            _c(DIM, f"  ⚙ {summary}", t_color),
+                                            enabled=True,
+                                        )
+                                        self.registry.set_shell_output_callback(tail_preview.push)
+                                    try:
+                                        tool_out = self.registry.execute(fn_name, fn_args, self.cwd)
+                                    finally:
+                                        if tail_preview is not None and self.registry is not None:
+                                            self.registry.set_shell_output_callback(None)
+                                            tail_preview.clear()
                         except KeyboardInterrupt:
                             t_stream.write(_c(YELLOW, "  [stopped]\n", t_color))
                             t_stream.flush()
@@ -1818,15 +2028,18 @@ HELP_TEXT = (
     "  /effort <level>     Set reasoning effort (none, low, medium, high, xhigh)\n"
     "  /model [id]         Switch model ID or list models from the active server\n"
     "  /profile [name]     Switch backend profile (Ollama, llama.cpp, Neutrino, etc.)\n"
+    "  /theme [name]       Switch color theme (cyberpunk, neon, ocean, default, mono)\n"
     "  /think [on|off]     Show or hide the model's thinking (shown by default)\n"
     "  /diff [on|off]      Show or hide colored file edit diffs (shown by default)\n"
     "  /approval <mode>    Set approval mode (workspace, edits, ask)\n"
     "  /undo               Revert file changes from the last turn\n"
+    "  /review [ref]       Review current git diff (or diff against <ref>)\n"
     "  /context            Show token usage, context window capacity, and KV cache stats\n"
     "  /compact [focus]    Summarize older turns with the model to free context space\n"
     "  /save [name]        Save the current session (optionally with a name)\n"
     "  /resume <id|name>   Load a previously saved session\n"
     "  /sessions [all]     List saved sessions (current folder, or all folders)\n"
+    "  /export [path.md]   Export this session transcript to a Markdown file\n"
     "  /status             Query server health and KV cache telemetry\n"
     "  /exit               Quit Collider (also Ctrl-D, or Ctrl-C twice)"
 )
@@ -1879,6 +2092,8 @@ def run_agent_session(
     approval: str = "workspace",
     show_diff: bool = True,
     raw_output: bool = False,
+    theme: str = "default",
+    bell_after_s: float = 15.0,
     max_steps: int = 50,
 ) -> int:
     """Run one-shot or interactive REPL session."""
@@ -1900,6 +2115,7 @@ def run_agent_session(
         approval=approval,
         show_diff=show_diff,
         raw_output=raw_output,
+        theme=theme,
         max_steps=max_steps,
         context_window=ctx,
         session_id=(str(resumed_session["id"]) if resumed_session and resumed_session.get("id") else None),
@@ -1996,10 +2212,26 @@ def run_agent_session(
             if not p_low or p_low in mid.lower()
         ]
 
+    def _theme_provider(prefix: str) -> List[Tuple[str, str]]:
+        p_low = prefix.lower()
+        return [
+            (name, get_theme(name).description + (" (active)" if name == session.theme.name else ""))
+            for name in THEME_CHOICES
+            if name.startswith(p_low)
+        ]
+
+    def _status_footer() -> Tuple[str, str]:
+        st = session.context_stats()
+        ctx_part = f"ctx {int(round(st['percent_used']))}%" if st.get("percent_used") is not None else f"~{st['estimated_tokens']} tok"
+        prof_part = f"{cur_profile} · " if cur_profile else ""
+        right = f"{ctx_part} · {prof_part}{session.client.model} · {session.effort} · {session.approval}"
+        return "/ commands · @ file · Ctrl-R history", right
+
     arg_providers = {
         "/resume": _resume_provider,
         "/profile": _profile_provider,
         "/model": _model_provider,
+        "/theme": _theme_provider,
     }
 
     rl_mod = None
@@ -2014,6 +2246,8 @@ def run_agent_session(
                     color=color,
                     custom_commands_fn=_custom_specs,
                     arg_providers=arg_providers,
+                    theme_fn=lambda: session.theme,
+                    status_footer_fn=_status_footer,
                 )
             else:
                 try:
@@ -2047,12 +2281,39 @@ def run_agent_session(
         n_tools = len(registry.names()) if registry else 0
         tool_note = f"{n_tools} tools" if session.tools_enabled else "chat only, no tools"
         print()
-        print(
-            f"{_c(CYAN, '⚡', color)} {_c(BOLD, 'Fermion Collider', color)} · "
-            f"{_c(GREEN, client.model, color)} {_c(DIM, f'({client.base_url})', color)}"
-        )
+        if color and session.theme.framed_prompt and session.theme.banner_stops:
+            try:
+                bw = max(40, min(80, shutil.get_terminal_size((72, 24)).columns - 2))
+            except Exception:
+                bw = 68
+            print(gradient_rule(bw, session.theme.rule_stops, color=True))
+            title_txt = gradient_text("⚡ Fermion Collider", session.theme.banner_stops, color=True, bold=True)
+            print(
+                f"{title_txt} · "
+                f"{session.theme.style(session.theme.secondary, client.model, True)} "
+                f"{session.theme.style(session.theme.muted, f'({client.base_url})', True)}"
+            )
+        else:
+            print(
+                f"{_c(CYAN, '⚡', color)} {_c(BOLD, 'Fermion Collider', color)} · "
+                f"{_c(GREEN, client.model, color)} {_c(DIM, f'({client.base_url})', color)}"
+            )
         prof_note = f" · profile={cur_profile}" if cur_profile else ""
         print(_c(DIM, f"  {kv_lbl} · {tool_note} · effort={session.effort} · approval={session.approval}{prof_note}", color))
+        git_info = git_workspace_summary(session.cwd)
+        if git_info:
+            if git_info["dirty"] == 0:
+                g_detail = "clean"
+            else:
+                g_parts = []
+                if git_info["staged"]:
+                    g_parts.append(f"{git_info['staged']} staged")
+                if git_info["unstaged"]:
+                    g_parts.append(f"{git_info['unstaged']} modified")
+                if git_info["untracked"]:
+                    g_parts.append(f"{git_info['untracked']} untracked")
+                g_detail = ", ".join(g_parts)
+            print(_c(DIM, f"  Git: {git_info['branch']} ({g_detail})", color))
         if instruction_sources:
             print(_c(DIM, f"  Instructions: {', '.join(instruction_sources)}", color))
         if custom_cmds:
@@ -2190,6 +2451,23 @@ def run_agent_session(
                         )
                     )
                     continue
+                if cmd == "/theme":
+                    target_th = text[len("/theme"):].strip().lower()
+                    if not target_th:
+                        print(f"Current theme: {session.theme.name}")
+                        for tname in THEME_CHOICES:
+                            t = get_theme(tname)
+                            mark = "*" if tname == session.theme.name else " "
+                            swatch = gradient_rule(8, t.rule_stops, char="█", color=color) if (color and t.rule_stops) else "        "
+                            print(f"  {mark} {tname:11s} {swatch}  {t.description}")
+                        continue
+                    if target_th not in THEME_CHOICES:
+                        print(_c(RED, f"✗ Unknown theme {target_th!r}. Available: {', '.join(THEME_CHOICES)}", color))
+                        continue
+                    session.theme = get_theme(target_th)
+                    preview = gradient_text(f"Theme set to {session.theme.name}", session.theme.banner_stops, color=color, bold=True) if (color and session.theme.banner_stops) else f"Theme set to {session.theme.name}"
+                    print(f"{session.theme.style(session.theme.success, '✓', color)} {preview} — {session.theme.description}")
+                    continue
                 if cmd == "/think":
                     session.show_thinking = (
                         parts[1].lower() in ("on", "1", "true", "yes")
@@ -2282,6 +2560,30 @@ def run_agent_session(
                             print(f"  - {r['id']}{tag}  ({r['turns']} turns, {ts})  {r['preview']}")
                         print()
                     continue
+                if cmd == "/export":
+                    raw_out = text[len("/export"):].strip()
+                    if raw_out:
+                        exp_path = Path(raw_out).expanduser()
+                        if not exp_path.is_absolute():
+                            exp_path = Path(session.cwd) / exp_path
+                    else:
+                        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                        exp_path = Path(session.cwd) / f"collider-export-{stamp}.md"
+                    try:
+                        md_body = export_session_markdown(
+                            session.messages,
+                            cwd=session.cwd,
+                            model=session.client.model,
+                            effort=session.effort,
+                            session_name=session.session_name,
+                            session_id=session.session_id,
+                        )
+                        exp_path.parent.mkdir(parents=True, exist_ok=True)
+                        exp_path.write_text(md_body, encoding="utf-8")
+                        print(_c(GREEN, f"✓ Exported session to {exp_path} ({len(md_body.encode('utf-8'))} bytes).", color))
+                    except OSError as exc:
+                        print(_c(RED, f"✗ Could not export session: {exc}", color))
+                    continue
                 if cmd == "/status":
                     st = session.client.status(timeout=2.0)
                     print(json.dumps(st, indent=2) if st else "  Server unavailable.")
@@ -2293,12 +2595,30 @@ def run_agent_session(
                     text = cobj.render(arg_tail)
                     if interactive:
                         print(_c(DIM, f"  [template /{cobj.name} ({cobj.source})]", color))
+                elif cmd == "/review":
+                    ref_arg = text[len("/review"):].strip() or None
+                    diff_txt, label_or_err = gather_git_diff(session.cwd, ref=ref_arg)
+                    if diff_txt is None:
+                        print(_c(YELLOW, label_or_err, color))
+                        continue
+                    if interactive:
+                        print(_c(DIM, f"  [reviewing {label_or_err} ({len(diff_txt)} chars)]", color))
+                    text = (
+                        f"Review the following `{label_or_err}` carefully. Focus on bugs, edge cases, "
+                        "security/safety issues, regressions, and concrete improvements (with file/line references):\n\n"
+                        f"```diff\n{diff_txt}\n```"
+                    )
                 else:
                     print(_c(YELLOW, f"Unknown command: {cmd} (try /help)", color))
                     continue
 
             try:
+                t_turn = time.perf_counter()
                 session.run_turn(text, interactive=interactive)
+                if interactive and bell_after_s > 0 and (time.perf_counter() - t_turn) >= bell_after_s:
+                    if getattr(sys.stdout, "isatty", lambda: False)():
+                        sys.stdout.write("\a")
+                        sys.stdout.flush()
                 if autosave and any(m.get("role") == "user" for m in session.messages):
                     try:
                         session.save()

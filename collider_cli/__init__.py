@@ -13,7 +13,8 @@ from .client import (
 )
 from .config import CustomCommand, load_config, load_custom_commands, load_profiles, load_project_instructions
 from .mcp import HTTPMCPServerBridge, MCPServerBridge, load_mcp_servers_from_config
-from .sessions import latest_session, list_sessions, load_session, save_session
+from .sessions import export_session_markdown, latest_session, list_sessions, load_session, save_session
+from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
 from .tools import ToolRegistry, ToolSpec, register_builtin_tools
 
 __version__ = "1.0.13"
@@ -27,9 +28,15 @@ __all__ = [
     "KV_AUTO_COMPACT_MIN_CTX",
     "KV_PUBLIC_CHOICES",
     "MCPServerBridge",
+    "THEME_CHOICES",
+    "Theme",
     "ToolRegistry",
     "ToolSpec",
     "ensure_local_server",
+    "export_session_markdown",
+    "get_theme",
+    "gradient_rule",
+    "gradient_text",
     "kv_display_label",
     "latest_session",
     "list_sessions",
@@ -44,4 +51,5 @@ __all__ = [
     "resolve_kv_alias",
     "run_agent_session",
     "save_session",
+    "shimmer_text",
 ]

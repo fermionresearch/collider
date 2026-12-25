@@ -194,3 +194,76 @@ def load_session(ref: str, *, cwd: Optional[str] = None) -> Dict[str, Any]:
         raise RuntimeError(f"Ambiguous session prefix {key!r}; matches: {ids}")
 
     raise RuntimeError(f"Session not found: {key!r}. Run /sessions to list saved sessions.")
+
+
+def export_session_markdown(
+    messages: List[Dict[str, Any]],
+    *,
+    cwd: str,
+    model: str,
+    effort: str = "medium",
+    session_name: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> str:
+    """Format conversation history as a clean, readable Markdown transcript."""
+    now = _utc_now()
+    title = session_name or session_id or "Session Transcript"
+    user_turns = _turn_count(messages)
+    lines: List[str] = [
+        f"# Fermion Collider — {title}",
+        "",
+        f"- **Model:** `{model}` (effort: `{effort}`)",
+        f"- **Workspace:** `{os.path.realpath(cwd)}`",
+        f"- **Exported:** `{now}`",
+        f"- **User turns:** {user_turns}",
+        "",
+        "---",
+        "",
+    ]
+
+    turn_no = 0
+    for m in messages:
+        role = str(m.get("role") or "")
+        if role == "system":
+            continue
+        content = str(m.get("content") or "").strip()
+        if role == "user":
+            turn_no += 1
+            lines.append(f"## Turn {turn_no} — User")
+            lines.append("")
+            lines.append(content or "*(empty)*")
+            lines.append("")
+        elif role == "assistant":
+            tcs = m.get("tool_calls") or []
+            if tcs:
+                lines.append("### Tool Calls")
+                lines.append("")
+                for tc in tcs:
+                    fn = tc.get("function") or {}
+                    nm = str(fn.get("name") or "tool")
+                    raw_args = str(fn.get("arguments") or "{}")
+                    if len(raw_args) > 240:
+                        raw_args = raw_args[:237] + "..."
+                    lines.append(f"- `{nm}`: `{raw_args}`")
+                lines.append("")
+            if content:
+                lines.append("### Assistant")
+                lines.append("")
+                lines.append(content)
+                lines.append("")
+        elif role == "tool":
+            nm = str(m.get("name") or "tool")
+            snippet = content
+            if len(snippet) > 1200:
+                snippet = snippet[:800] + "\n... [truncated] ...\n" + snippet[-300:]
+            lines.append(f"<details><summary>Tool result: <code>{nm}</code> ({len(content)} chars)</summary>")
+            lines.append("")
+            lines.append("```text")
+            lines.append(snippet)
+            lines.append("```")
+            lines.append("")
+            lines.append("</details>")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+

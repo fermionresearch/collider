@@ -39,6 +39,7 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 | **Phase 4** | MCP Transport Expansion & Client Resilience | `mcp.py`, `client.py`, `agent.py` |
 | **Phase 5** | Live Prompt Power-Ups, Custom Commands & Multi-Backend Profiles | `prompt.py`, `config.py`, `agent.py`, `cli.py` |
 | **Phase 6** | Streaming Shell Output, Git Workflows & Session Export | `tools.py`, `agent.py`, `sessions.py` |
+| **Phase 7** | Cyberpunk & TrueColor Gradient Themeing | `theme.py` *(new)*, `prompt.py`, `markdown.py`, `agent.py`, `cli.py`, `config.py` |
 
 ---
 
@@ -201,6 +202,26 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 
 ---
 
+### Phase 7 — Cyberpunk & TrueColor Gradient Themeing
+
+**Goal:** Add selectable 24-bit TrueColor terminal themes (including a `cyberpunk` theme with teal→violet→magenta gradient prompt bars, animated rainbow shimmer sweeps across working status lines, and a live context/model footer bar), 100% pure Python stdlib with graceful `NO_COLOR`/fallback support.
+
+#### Deliverables
+1. **Theme Engine (`collider_cli/theme.py`)**
+   - Built-in palettes: `default`, `cyberpunk` (neon cyan / electric violet / hot magenta / acid amber), `neon`, `ocean`, and `mono`.
+   - 24-bit TrueColor (`\033[38;2;R;G;Bm`) gradient bar renderer (`gradient_rule(width, stops)`) for sleek horizontal borders above & below the prompt.
+   - Animated shimmer/rainbow wave text renderer (`shimmer_text(text, phase, stops)`) sweeping smoothly back and forth across active status text (`Thinking…`, `Running command…`) while waiting.
+2. **Framed Prompt & Status Footer (`prompt.py`, `agent.py`)**
+   - Optional gradient separator bars framing the `❯ ` prompt line and a compact footer showing live `ctx XX%`, active model/profile, effort, and approval mode.
+   - Theme-aware coloring across startup banner, Markdown headings/code fences, diffs, tool calls, and popup selection highlight.
+3. **Theme Selection & Persistence (`cli.py`, `config.py`, `agent.py`)**
+   - `--theme <name>` CLI flag, `"theme"` config key in `config.json` / `.collider.json`, and live `/theme <name>` slash command (with live dropdown picker in `/theme `).
+
+#### Verification
+- Unit tests for TrueColor gradient interpolation, shimmer sweep frames, palette switching, `NO_COLOR` fallback, `--theme` / config precedence, and `/theme` REPL switching.
+
+---
+
 ## 4. Progress Tracking
 
 - [x] **Phase 1:** Coding Tools, Diffs, Safety & Bug Fixes
@@ -208,4 +229,5 @@ Fermion Collider (`collider_cli`) is a compact, well-engineered, zero-dependency
 - [x] **Phase 3:** Terminal & REPL UX
 - [x] **Phase 4:** MCP Expansion & Client Reliability
 - [x] **Phase 5:** Live Prompt Power-Ups, Custom Commands & Multi-Backend Profiles
-- [ ] **Phase 6:** Streaming Shell Output, Git Workflows & Session Export
+- [x] **Phase 6:** Streaming Shell Output, Git Workflows & Session Export
+- [x] **Phase 7:** Cyberpunk & TrueColor Gradient Themeing

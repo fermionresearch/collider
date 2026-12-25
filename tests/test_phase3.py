@@ -173,13 +173,15 @@ class TestMultilineSpinnerAndBareSlash(unittest.TestCase):
         self.assertEqual(read_multiline_input("plain line", lambda _p: ""), "plain line")
 
     def test_spinner_draws_and_clears(self):
+        from collider_cli.tools import clean_terminal_text
+
         buf = io.StringIO()
         sp = _Spinner(buf, enabled=True, label="waiting…")
         sp.start()
         time.sleep(0.28)
         sp.stop()
         out = buf.getvalue()
-        self.assertIn("waiting…", out)
+        self.assertIn("waiting…", clean_terminal_text(out))
         self.assertTrue(out.endswith("\r\033[2K"))
 
     def test_bare_slash_prints_help_and_raw_flag_parses(self):

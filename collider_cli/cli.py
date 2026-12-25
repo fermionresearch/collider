@@ -29,6 +29,7 @@ from .client import (
 from .config import load_config, load_custom_commands, load_profiles, load_project_instructions
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .sessions import latest_session, load_session
+from .theme import THEME_CHOICES
 from .tools import ToolRegistry, register_builtin_tools
 
 _KNOWN_SUBCMDS = {"cli", "agent", "chat", "tools", "status", "doctor"}
@@ -128,6 +129,15 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
     p.set_defaults(show_diff=True)
     p.add_argument("--raw", dest="raw_output", action="store_true",
                    help="Disable ANSI Markdown formatting in interactive output")
+    p.add_argument(
+        "--theme",
+        default="default",
+        choices=list(THEME_CHOICES),
+        help="Color theme for interactive output: default, cyberpunk, neon, ocean, mono",
+    )
+    p.add_argument("--no-bell", dest="bell_after_s", action="store_const", const=0.0,
+                   help="Disable terminal bell notification after long turns")
+    p.set_defaults(bell_after_s=15.0)
     p.add_argument(
         "--approval",
         default="workspace",
@@ -479,6 +489,10 @@ def _apply_config(
         args.show_diff = cfg["show_diff"]
     if "raw_output" in cfg and isinstance(cfg["raw_output"], bool) and can_set("raw_output"):
         args.raw_output = cfg["raw_output"]
+    if "theme" in cfg and cfg["theme"] in THEME_CHOICES and can_set("theme"):
+        args.theme = str(cfg["theme"])
+    if "bell_after_s" in cfg and isinstance(cfg["bell_after_s"], (int, float)) and cfg["bell_after_s"] >= 0 and can_set("bell_after_s"):
+        args.bell_after_s = float(cfg["bell_after_s"])
     if "all_tools" in cfg and isinstance(cfg["all_tools"], bool) and can_set("all_tools"):
         args.all_tools = cfg["all_tools"]
     if "approval" in cfg and cfg["approval"] in APPROVAL_CHOICES and can_set("approval"):
@@ -565,6 +579,8 @@ def _cmd_run(args) -> int:
             approval=str(getattr(args, "approval", "workspace") or "workspace"),
             show_diff=bool(getattr(args, "show_diff", True)),
             raw_output=bool(getattr(args, "raw_output", False)),
+            theme=str(getattr(args, "theme", "default") or "default"),
+            bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
         )
     except RuntimeError as exc:

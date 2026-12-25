@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule
+
 BOLD = "\033[1m"
 DIM = "\033[2m"
 CYAN = "\033[1;36m"
@@ -32,15 +34,18 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/effort", "<level>", "Set reasoning effort (none|low|medium|high|xhigh)", takes_arg=True),
     SlashCommandSpec("/model", "[id]", "Switch model or list models from server", takes_arg=True),
     SlashCommandSpec("/profile", "[name]", "Switch backend profile (Ollama, llama.cpp, Neutrino, etc.)", takes_arg=True),
+    SlashCommandSpec("/theme", "[name]", "Switch color theme (cyberpunk, neon, ocean, default, mono)", takes_arg=True),
     SlashCommandSpec("/think", "[on|off]", "Show or hide model thinking", takes_arg=False),
     SlashCommandSpec("/diff", "[on|off]", "Show or hide colored file edit diffs", takes_arg=False),
     SlashCommandSpec("/approval", "<mode>", "Set approval mode (workspace|edits|ask)", takes_arg=True),
     SlashCommandSpec("/undo", "", "Revert file changes from the last turn"),
+    SlashCommandSpec("/review", "[ref]", "Review current git diff (or diff against <ref>)", takes_arg=False),
     SlashCommandSpec("/context", "", "Show token usage, context bar, and KV cache stats"),
     SlashCommandSpec("/compact", "[focus]", "Summarize older turns to free context space", takes_arg=False),
     SlashCommandSpec("/save", "[name]", "Save the current session (optionally named)", takes_arg=False),
     SlashCommandSpec("/resume", "<id|name>", "Load a previously saved session", takes_arg=True),
     SlashCommandSpec("/sessions", "[all]", "List saved sessions", takes_arg=False),
+    SlashCommandSpec("/export", "[path.md]", "Export this session transcript to Markdown", takes_arg=False),
     SlashCommandSpec("/status", "", "Query server health and KV cache telemetry"),
     SlashCommandSpec("/exit", "", "Quit Collider"),
 )
@@ -148,13 +153,13 @@ def get_completions(
         if " " not in before:
             needle = before.lower()
             items: List[CompletionItem] = []
-            seen_cmds: set[str] = set()
-            all_specs = list(SLASH_COMMANDS) + list(custom_commands or [])
+            custom_by_key = {spec.name.lower(): spec for spec in (custom_commands or [])}
+            all_specs: List[SlashCommandSpec] = [
+                custom_by_key.pop(spec.name.lower(), spec) for spec in SLASH_COMMANDS
+            ]
+            all_specs.extend(custom_by_key.values())
             for spec in all_specs:
                 key = spec.name.lower()
-                if key in seen_cmds:
-                    continue
-                seen_cmds.add(key)
                 if key.startswith(needle):
                     lbl = f"{spec.name} {spec.args}".strip()
                     ins = spec.name + (" " if spec.takes_arg else "")
@@ -204,6 +209,20 @@ def get_completions(
                     submit_on_enter=True,
                 )
                 for val, desc in provided
+            ]
+            return ("arg", items) if items else ("", [])
+        if cmd == "/theme" and " " not in arg_prefix:
+            items = [
+                CompletionItem(
+                    insert=ch,
+                    label=f"/theme {ch}",
+                    description=get_theme(ch).description,
+                    replace_start=arg_start,
+                    replace_end=cursor,
+                    submit_on_enter=True,
+                )
+                for ch in THEME_CHOICES
+                if ch.startswith(arg_prefix.lower())
             ]
             return ("arg", items) if items else ("", [])
         return "", []
@@ -376,12 +395,16 @@ class InteractivePrompt:
         color: bool = True,
         custom_commands_fn: Optional[Callable[[], Sequence[SlashCommandSpec]]] = None,
         arg_providers: Optional[Dict[str, Callable[[str], List[Tuple[str, str]]]]] = None,
+        theme_fn: Optional[Callable[[], Theme]] = None,
+        status_footer_fn: Optional[Callable[[], Tuple[str, str]]] = None,
     ):
         self.cwd_fn = cwd_fn
         self.history_path = history_path
         self.color = color
         self.custom_commands_fn = custom_commands_fn
         self.arg_providers = arg_providers or {}
+        self.theme_fn = theme_fn
+        self.status_footer_fn = status_footer_fn
         self.history: List[str] = []
         self._load_history()
 
@@ -508,7 +531,9 @@ class InteractivePrompt:
         search_skip = 0
         search_saved_buf = ""
         search_saved_cursor = 0
-        prompt_prefix = f"{self._c(BOLD, prompt_symbol)} "
+        theme = self.theme_fn() if self.theme_fn else get_theme("default")
+        framed = bool(theme.framed_prompt and self.color)
+        prompt_prefix = f"{theme.style(theme.prompt_symbol, prompt_symbol, self.color)} "
         prompt_vis_len = sum(_char_width(c) for c in prompt_symbol) + 1
 
         def clear_render() -> None:
@@ -531,11 +556,8 @@ class InteractivePrompt:
                 hit = _search_history(self.history, search_query, skip=search_skip)
                 matched_text = hit[1] if hit is not None else "(no match)"
                 s_prefix = f"(reverse-i-search)'{search_query}': "
-                display_line = s_prefix + matched_text
-                if len(display_line) > width - 1:
-                    display_line = display_line[: max(10, width - 4)] + "..."
-                hint_line = self._c(DIM, "  Ctrl-R older match · Enter/Tab accept · Esc cancel"[: width - 1])
-                out.write(self._c(CYAN if self.color else "", s_prefix) + matched_text[: max(0, width - len(s_prefix) - 1)])
+                hint_line = theme.style(theme.muted, "  Ctrl-R older match · Enter/Tab accept · Esc cancel"[: width - 1], self.color)
+                out.write(theme.style(theme.accent, s_prefix, self.color) + matched_text[: max(0, width - len(s_prefix) - 1)])
                 out.write("\r\n\033[2K" + hint_line)
                 out.write("\033[1A")
                 col = min(width - 1, len(s_prefix) - 3)  # cursor inside `'query'`
@@ -580,18 +602,41 @@ class InteractivePrompt:
                     lbl = f"{it.label:22s}"
                     desc = it.description
                     if is_sel:
-                        row = "  " + self._c(CYAN if self.color else "", marker + lbl) + (
+                        row = "  " + theme.style(theme.accent, marker + lbl, self.color) + (
                             " " + self._c(BOLD, desc[: max(0, width - len(lbl) - 6)]) if desc else ""
                         )
                     else:
-                        row = "  " + self._c(DIM, marker + lbl + (" " + desc[: max(0, width - len(lbl) - 6)] if desc else ""))
+                        row = "  " + theme.style(theme.muted, marker + lbl + (" " + desc[: max(0, width - len(lbl) - 6)] if desc else ""), self.color)
                     lines_to_draw.append(row)
                 extra = len(items) - len(visible)
                 footer = f"  ({extra} more) · {hint}" if extra > 0 else f"  {hint}"
-                lines_to_draw.append(self._c(DIM, footer[: width - 1]))
+                lines_to_draw.append(theme.style(theme.muted, footer[: width - 1], self.color))
                 for ln in lines_to_draw:
                     out.write("\r\n\033[2K" + ln)
                 rendered_popup_lines = len(lines_to_draw)
+            elif framed:
+                rule = gradient_rule(max(8, width - 1), theme.rule_stops, color=self.color)
+                left_txt, right_txt = ("/ commands · @ file · Ctrl-R history", "")
+                if self.status_footer_fn:
+                    try:
+                        left_txt, right_txt = self.status_footer_fn()
+                    except Exception:
+                        pass
+                avail = max(10, width - 2)
+                if right_txt and len(left_txt) + len(right_txt) + 2 <= avail:
+                    gap = " " * (avail - len(left_txt) - len(right_txt))
+                    footer_line = (
+                        " " + theme.style(theme.muted, left_txt, self.color)
+                        + gap
+                        + theme.style(theme.secondary, right_txt, self.color)
+                    )
+                elif right_txt:
+                    footer_line = " " + theme.style(theme.secondary, right_txt[:avail], self.color)
+                else:
+                    footer_line = " " + theme.style(theme.muted, left_txt[:avail], self.color)
+                out.write("\r\n\033[2K" + rule)
+                out.write("\r\n\033[2K" + footer_line)
+                rendered_popup_lines = 2
 
             # Move cursor from bottom (end_row + rendered_popup_lines) back to (cursor_row, cursor_col)
             up_rows = rendered_popup_lines + (end_row - cursor_row)
@@ -609,7 +654,11 @@ class InteractivePrompt:
             sel_idx = 0
             popup_dismissed = False
 
-        out.write("\n")
+        if framed:
+            w0 = self._term_width()
+            out.write("\n" + gradient_rule(max(8, w0 - 1), theme.rule_stops, color=self.color) + "\n")
+        else:
+            out.write("\n")
         out.flush()
         try:
             tty.setcbreak(fd)
