@@ -128,6 +128,43 @@ class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
             self.assertEqual(len(srv2.chat_bodies()), 1)
             self.assertIn("Primary plan: delete everything.", srv2.chat_bodies()[0]["messages"][-1]["content"])
 
+    def test_build_ask_handoff_includes_task_tool_trace_git_status_and_diff(self):
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=td, check=True)
+            fp = Path(td) / "app.py"
+            fp.write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=td, check=True)
+            fp.write_text("x = 2\n", encoding="utf-8")
+            (Path(td) / "stray.png").write_bytes(b"PNG")
+
+            client = ColliderClient(base_url="http://127.0.0.1:9/v1", model="neutrino-2")
+            session = AgentSession(client, registry=None, cwd=td)
+            session.messages.extend([
+                {"role": "user", "content": "Bump x to 2 and verify"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "t1", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "app.py"})}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "t1", "name": "edit_file", "content": json.dumps({"ok": True, "path": "app.py"})},
+                {"role": "assistant", "content": "Updated app.py cleanly."},
+            ])
+
+            handoff = session.build_ask_handoff("Check for side effects", max_chars=16000)
+            self.assertIsNotNone(handoff)
+            self.assertIn("Check for side effects", handoff)
+            self.assertIn("Bump x to 2 and verify", handoff)
+            self.assertIn("edit_file(app.py)", handoff)
+            self.assertIn("Updated app.py cleanly.", handoff)
+            self.assertIn("stray.png", handoff)
+            self.assertIn("+x = 2", handoff)
+            self.assertLessEqual(len(handoff), 16000)
+
     def test_undo_list_previews_checkpoints_without_reverting(self):
         with tempfile.TemporaryDirectory() as td:
             reg = ToolRegistry()

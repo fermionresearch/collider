@@ -1537,6 +1537,132 @@ class AgentSession:
             "remaining_turns": sum(1 for m in self.messages if m.get("role") == "user"),
         }
 
+    def build_ask_handoff(
+        self,
+        question: Optional[str] = None,
+        *,
+        max_chars: int = 16000,
+    ) -> Optional[str]:
+        """Build a bounded, ground-truth handoff packet for `/ask <profile> [question]`.
+
+        Includes recent conversation context, the last turn's tool trace (summaries + outcomes),
+        live `git status --short` and `git diff` from the workspace, and the primary model's final summary.
+        """
+        non_sys = [m for m in self.messages if m.get("role") != "system"]
+        last_assistant = next(
+            (str(m.get("content") or "").strip() for m in reversed(non_sys) if m.get("role") == "assistant" and m.get("content")),
+            "",
+        )
+        q_clean = (question or "").strip()
+        if not non_sys and not q_clean:
+            diff_txt, _lbl = gather_git_diff(self.cwd, ref="--staged", max_chars=8000)
+            if diff_txt is None:
+                return None
+            return f"Review this staged diff concisely:\n\n```diff\n{diff_txt}\n```"
+
+        # 1. Locate the last user turn index to separate prior history from current turn's tool trace
+        user_indices = [i for i, m in enumerate(non_sys) if m.get("role") == "user"]
+        last_u_idx = user_indices[-1] if user_indices else -1
+
+        sections: List[str] = []
+        if q_clean:
+            sections.append(f"Review request:\n{q_clean}")
+        else:
+            sections.append(
+                "Review request:\nVerify the primary assistant's claims against the actual tool trace, "
+                "git status, and git diff below. Flag concrete bugs, unintended side effects (such as "
+                "modified/untracked files), missed edge cases, or discrepancies. Stay concise and grounded "
+                "in the evidence shown."
+            )
+
+        # 2. Compact prior turn digest (up to 3 prior user/assistant exchanges before the last turn)
+        if len(user_indices) >= 2:
+            prior_lines: List[str] = []
+            for pos in range(max(0, len(user_indices) - 4), len(user_indices) - 1):
+                u_i = user_indices[pos]
+                nxt_i = user_indices[pos + 1]
+                u_txt = " ".join(self._extract_text(non_sys[u_i].get("content")).split())
+                a_txt = ""
+                for j in range(nxt_i - 1, u_i, -1):
+                    if non_sys[j].get("role") == "assistant" and non_sys[j].get("content"):
+                        a_txt = " ".join(str(non_sys[j]["content"]).split())
+                        break
+                if u_txt:
+                    prior_lines.append(f"- User: {u_txt[:220]}")
+                if a_txt:
+                    prior_lines.append(f"  Assistant: {a_txt[:280]}")
+            if prior_lines:
+                sections.append("Prior conversation summary:\n" + "\n".join(prior_lines)[:1800])
+
+        # 3. Last user prompt + last turn's tool execution trace
+        if last_u_idx >= 0:
+            last_u_txt = self._extract_text(non_sys[last_u_idx].get("content")).strip()
+            if last_u_txt:
+                sections.append(f"Latest user task:\n{last_u_txt[:1800]}")
+
+            tool_results: Dict[str, str] = {}
+            for m in non_sys[last_u_idx + 1:]:
+                if m.get("role") == "tool" and m.get("tool_call_id"):
+                    tool_results[str(m["tool_call_id"])] = str(m.get("content") or "")
+
+            trace_lines: List[str] = []
+            for m in non_sys[last_u_idx + 1:]:
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    for tc in m.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        fname = str(fn.get("name") or "")
+                        summary = _summarize_tool_call(fname, fn.get("arguments"))
+                        raw_out = tool_results.get(str(tc.get("id") or ""), "")
+                        compact_out = " ".join(raw_out.split())
+                        if len(compact_out) > 260:
+                            compact_out = compact_out[:120] + " ... " + compact_out[-120:]
+                        trace_lines.append(f"- {summary} -> {compact_out}" if compact_out else f"- {summary}")
+            if trace_lines:
+                sections.append("Tools executed in latest turn:\n" + "\n".join(trace_lines)[:3200])
+
+        # 4. Primary assistant's final response
+        if last_assistant:
+            sections.append(f"Primary assistant ({self.client.model}) final summary:\n{last_assistant[:3200]}")
+
+        # 5. Live git ground truth (status + bounded diff)
+        if shutil.which("git"):
+            try:
+                st_p = subprocess.run(
+                    ["git", "status", "--short"],
+                    cwd=self.cwd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5.0,
+                )
+                if st_p.returncode == 0 and (st_p.stdout or "").strip():
+                    st_lines = (st_p.stdout or "").strip().splitlines()
+                    st_body = "\n".join(st_lines[:40])
+                    if len(st_lines) > 40:
+                        st_body += f"\n... ({len(st_lines) - 40} more)"
+                    sections.append(f"Workspace `git status --short`:\n```\n{st_body}\n```")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            diff_txt, diff_lbl = gather_git_diff(self.cwd, max_chars=6500)
+            if diff_txt:
+                sections.append(f"Workspace `{diff_lbl}`:\n```diff\n{diff_txt}\n```")
+
+        combined = "\n\n".join(sections)
+        if len(combined) > max_chars:
+            combined = combined[: max_chars - 32] + "\n[... handoff truncated ...]"
+        return combined
+
+    @staticmethod
+    def _extract_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            return "\n".join(p for p in parts if p)
+        return str(content or "")
+
     def fork(self, name: Optional[str] = None) -> Dict[str, Any]:
         """Branch the current conversation into a new saved session ID without mutating the original."""
         rec = save_session(
@@ -3474,25 +3600,10 @@ def run_agent_session(
                     alt_key = str(pcfg.get("api_key") or session.client.api_key)
                     alt_model = str(pcfg.get("model") or session.client.model)
                     alt_effort = normalize_effort(pcfg.get("effort")) or "none"
-                    last_assistant = next(
-                        (str(m.get("content") or "") for m in reversed(session.messages) if m.get("role") == "assistant" and m.get("content")),
-                        "",
-                    )
-                    if last_assistant and not ask_q:
-                        ask_user_msg = (
-                            "Review the assistant response below carefully for bugs, inaccuracies, missed edge cases, "
-                            f"or better alternatives. Be concise and direct:\n\n{last_assistant}"
-                        )
-                    elif last_assistant and ask_q:
-                        ask_user_msg = f"{ask_q}\n\nContext (last assistant response):\n{last_assistant}"
-                    elif ask_q:
-                        ask_user_msg = ask_q
-                    else:
-                        diff_txt, lbl_err = gather_git_diff(session.cwd, ref="--staged")
-                        if diff_txt is None:
-                            print(_c(YELLOW, "No assistant reply yet — pass a question: /ask <profile> <question>", color))
-                            continue
-                        ask_user_msg = f"Review this {lbl_err} concisely:\n\n```diff\n{diff_txt}\n```"
+                    ask_user_msg = session.build_ask_handoff(ask_q or None)
+                    if ask_user_msg is None:
+                        print(_c(YELLOW, "No assistant reply or staged diff yet — pass a question: /ask <profile> <question>", color))
+                        continue
                     alt_client = ColliderClient(base_url=alt_base, api_key=alt_key, model=alt_model)
                     swapped_gpu = bool(
                         low_vram
@@ -3517,7 +3628,13 @@ def run_agent_session(
                         alt_md = MarkdownStreamer(sys.stdout.write, enabled=(not session.raw_output and color), theme=session.theme)
                         alt_res = alt_client.stream_chat_completion(
                             messages=[
-                                {"role": "system", "content": "You are a concise, critical technical reviewer providing a second opinion."},
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "You are a concise, critical technical reviewer providing a grounded second opinion. "
+                                        "Base your findings on the tool execution trace, git status, and git diff provided."
+                                    ),
+                                },
                                 {"role": "user", "content": ask_user_msg},
                             ],
                             tools=None,
