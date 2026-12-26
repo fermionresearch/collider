@@ -20,7 +20,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .client import ColliderClient, _is_loopback, stop_local_server
+from .client import ColliderClient, _is_loopback, ensure_local_server, start_strata_profile, stop_local_server
 from .config import CustomCommand, save_user_config_updates, user_config_path
 from .hooks import HookRunner
 from .markdown import MarkdownStreamer
@@ -83,6 +83,16 @@ SYSTEM_PROMPT_CHAT = (
     "Never write tool calls or function-call JSON. If a request needs files or commands, answer from what "
     "the user has shared, or tell them to run `collider` (agent mode) so you can use tools."
 )
+
+
+def _status_context_window(st: Optional[dict]) -> Optional[int]:
+    """Extract context window size from a server status payload (fermion, llama.cpp, Strata, etc.)."""
+    if not isinstance(st, dict):
+        return None
+    try:
+        return int(st.get("max_seq") or st.get("context_window") or st.get("max_context") or 0) or None
+    except (TypeError, ValueError):
+        return None
 
 
 def _use_color(stream=None) -> bool:
@@ -1896,10 +1906,7 @@ class AgentSession:
         self._last_prompt_chars = 0
         self._last_cached_tokens = 0
         st = new_client.status(timeout=2.0)
-        try:
-            ctx = int((st or {}).get("max_seq") or (st or {}).get("context_window") or 0) or None
-        except (TypeError, ValueError):
-            ctx = None
+        ctx = _status_context_window(st)
         if ctx:
             self.context_window = ctx
         return {"profile": name, "base_url": new_client.base_url, "model": new_client.model, "status": st}
@@ -2990,17 +2997,15 @@ def run_agent_session(
     hook_runner: Optional[HookRunner] = None,
     on_unload: Optional[Callable[[ColliderClient], str]] = None,
     on_ensure_primary: Optional[Callable[[ColliderClient], Optional[dict]]] = None,
+    on_profile_change: Optional[Callable[[ColliderClient, Optional[str]], None]] = None,
+    strata_profile: Optional[str] = None,
     low_vram: bool = False,
     test_cmd: Optional[str] = None,
     bell_after_s: float = 15.0,
     max_steps: int = 50,
 ) -> int:
     """Run one-shot or interactive REPL session."""
-    ctx = None
-    try:
-        ctx = int((server_status or {}).get("max_seq") or (server_status or {}).get("context_window") or 0) or None
-    except (TypeError, ValueError):
-        ctx = None
+    ctx = _status_context_window(server_status)
     session = AgentSession(
         client,
         registry,
@@ -3057,8 +3062,13 @@ def run_agent_session(
 
     profs = dict(profiles or {})
     cur_profile = active_profile
+    active_strata: Optional[str] = (
+        str(strata_profile).strip()
+        if strata_profile
+        else (str((profs.get(cur_profile) or {}).get("strata_profile") or "").strip() or None)
+    )
     primary_base_url = client.base_url
-    primary_unloaded = False
+    active_unloaded = False
     custom_cmds = dict(custom_commands or {})
     model_cache: Dict[str, Any] = {"base_url": "", "ts": 0.0, "ids": []}
 
@@ -3358,31 +3368,38 @@ def run_agent_session(
                         print(_c(RED, f"✗ Unknown profile {target_prof!r}. Available: {avail}", color))
                         continue
                     prev_client = session.client
-                    target_base = str(profs[target_prof].get("base_url") or prev_client.base_url)
+                    prev_strata = active_strata
+                    target_pcfg = profs[target_prof]
+                    target_base = str(target_pcfg.get("base_url") or prev_client.base_url)
                     if low_vram and target_base != prev_client.base_url and _is_loopback(prev_client.host):
                         if interactive:
                             print(_c(DIM, "  [GPU swap: unloading previous model to free VRAM...]", color), flush=True)
-                        if on_unload is not None:
+                        if prev_client.base_url == primary_base_url and on_unload is not None:
                             on_unload(prev_client)
                         else:
-                            stop_local_server(prev_client)
-                        if prev_client.base_url == primary_base_url:
-                            primary_unloaded = True
+                            stop_local_server(prev_client, strata_profile=prev_strata)
                         time.sleep(0.25)
-                    info = session.switch_profile(target_prof, profs[target_prof])
+                    info = session.switch_profile(target_prof, target_pcfg)
                     cur_profile = target_prof
+                    active_strata = str(target_pcfg.get("strata_profile") or "").strip() or None
+                    if on_profile_change is not None:
+                        on_profile_change(session.client, active_strata)
                     model_cache["ts"] = 0.0
-                    if session.client.base_url == primary_base_url and not info.get("status") and on_ensure_primary is not None:
-                        st_re = on_ensure_primary(session.client)
-                        if st_re:
-                            info["status"] = st_re
-                            primary_unloaded = False
-                            try:
-                                ctx_re = int(st_re.get("max_seq") or st_re.get("context_window") or 0) or None
+                    if not info.get("status"):
+                        try:
+                            st_re = None
+                            if session.client.base_url == primary_base_url and on_ensure_primary is not None:
+                                st_re = on_ensure_primary(session.client)
+                            elif active_strata and not target_pcfg.get("no_autostart") and _is_loopback(session.client.host):
+                                st_re = start_strata_profile(active_strata, session.client, quiet=not interactive)
+                            if st_re:
+                                info["status"] = st_re
+                                ctx_re = _status_context_window(st_re)
                                 if ctx_re:
                                     session.context_window = ctx_re
-                            except (TypeError, ValueError):
-                                pass
+                        except Exception as exc:
+                            print(_c(YELLOW, f"  Could not auto-start {target_prof}: {exc}", color))
+                    active_unloaded = not bool(info.get("status"))
                     live_note = "reachable" if info.get("status") else "not responding yet"
                     print(
                         _c(
@@ -3665,6 +3682,8 @@ def run_agent_session(
                         print(_c(YELLOW, "No assistant reply or staged diff yet — pass a question: /ask <profile> <question>", color))
                         continue
                     alt_client = ColliderClient(base_url=alt_base, api_key=alt_key, model=alt_model)
+                    alt_strata = str(pcfg.get("strata_profile") or "").strip() or None
+                    alt_temp_managed = None
                     swapped_gpu = bool(
                         low_vram
                         and alt_client.base_url != session.client.base_url
@@ -3674,14 +3693,33 @@ def run_agent_session(
                     if swapped_gpu:
                         if interactive:
                             print(_c(DIM, f"  [GPU swap: unloading {session.client.model} to free VRAM for {target_prof}...]", color), flush=True)
-                        if on_unload is not None:
+                        if session.client.base_url == primary_base_url and on_unload is not None:
                             on_unload(session.client)
                         else:
-                            stop_local_server(session.client)
-                        if session.client.base_url == primary_base_url:
-                            primary_unloaded = True
+                            stop_local_server(session.client, strata_profile=active_strata)
+                        active_unloaded = True
                         time.sleep(0.3)
                     try:
+                        if (
+                            _is_loopback(alt_client.host)
+                            and not pcfg.get("no_autostart")
+                            and alt_client.status(timeout=1.0) is None
+                        ):
+                            if alt_strata:
+                                if interactive:
+                                    print(_c(DIM, f"  [GPU swap: starting Strata profile {alt_strata}...]", color), flush=True)
+                                start_strata_profile(alt_strata, alt_client, quiet=not interactive)
+                            else:
+                                alt_temp_managed = ensure_local_server(
+                                    alt_client,
+                                    autostart=True,
+                                    kv=str(pcfg.get("kv") or "auto"),
+                                    ctx=(str(pcfg["ctx"]) if pcfg.get("ctx") is not None else None),
+                                    no_spec=bool(pcfg.get("no_spec", False)),
+                                    low_vram=bool(pcfg.get("low_vram", low_vram)),
+                                    effort=alt_effort,
+                                    quiet=not interactive,
+                                )
                         print(
                             f"\n{session.theme.style(session.theme.accent, f'◆ Second opinion ({target_prof} · {alt_model})', color)}"
                         )
@@ -3710,12 +3748,19 @@ def run_agent_session(
                     except Exception as exc:
                         print(_c(RED, f"✗ Second opinion failed ({target_prof} @ {alt_base}): {exc}", color))
                     finally:
-                        if swapped_gpu:
-                            u_res = stop_local_server(alt_client)
+                        if alt_temp_managed is not None and alt_temp_managed.process is not None:
+                            alt_temp_managed.stop()
+                            if swapped_gpu and interactive:
+                                print(
+                                    _c(DIM, f"  [GPU swap: Stopped {target_prof}; active model will reload on your next prompt.]", color),
+                                    flush=True,
+                                )
+                        elif swapped_gpu:
+                            u_res = stop_local_server(alt_client, strata_profile=alt_strata)
                             if interactive:
                                 note_u = u_res.get("message") if u_res.get("stopped") else f"Finished {target_prof}"
                                 print(
-                                    _c(DIM, f"  [GPU swap: {note_u} Primary model will reload on your next prompt.]", color),
+                                    _c(DIM, f"  [GPU swap: {note_u} Active model will reload on your next prompt.]", color),
                                     flush=True,
                                 )
                         alt_client.close()
@@ -3849,11 +3894,10 @@ def run_agent_session(
                 if cmd == "/unload":
                     msg = (
                         on_unload(session.client)
-                        if on_unload is not None
-                        else str(stop_local_server(session.client).get("message") or "Done.")
+                        if (session.client.base_url == primary_base_url and on_unload is not None)
+                        else str(stop_local_server(session.client, strata_profile=active_strata).get("message") or "Done.")
                     )
-                    if session.client.base_url == primary_base_url:
-                        primary_unloaded = True
+                    active_unloaded = True
                     print(_c(GREEN, f"✓ {msg}", color))
                     continue
                 if cmd == "/status":
@@ -3991,18 +4035,20 @@ def run_agent_session(
                     continue
 
             try:
-                if primary_unloaded and session.client.base_url == primary_base_url and on_ensure_primary is not None:
-                    if interactive:
-                        print(_c(DIM, f"  [GPU swap: reloading {session.client.model} onto GPU...]", color), flush=True)
-                    st_re = on_ensure_primary(session.client)
-                    primary_unloaded = False
-                    if isinstance(st_re, dict):
-                        try:
-                            ctx_re = int(st_re.get("max_seq") or st_re.get("context_window") or 0) or None
-                            if ctx_re:
-                                session.context_window = ctx_re
-                        except (TypeError, ValueError):
-                            pass
+                if active_unloaded:
+                    st_re = None
+                    if session.client.base_url == primary_base_url and on_ensure_primary is not None:
+                        if interactive:
+                            print(_c(DIM, f"  [GPU swap: reloading {session.client.model} onto GPU...]", color), flush=True)
+                        st_re = on_ensure_primary(session.client)
+                    elif active_strata and _is_loopback(session.client.host):
+                        if interactive:
+                            print(_c(DIM, f"  [GPU swap: reloading Strata profile {active_strata} onto GPU...]", color), flush=True)
+                        st_re = start_strata_profile(active_strata, session.client, quiet=not interactive)
+                    active_unloaded = False
+                    ctx_re = _status_context_window(st_re)
+                    if ctx_re:
+                        session.context_window = ctx_re
                 t_turn = time.perf_counter()
                 session.run_turn(text, interactive=interactive)
                 if interactive and bell_after_s > 0 and (time.perf_counter() - t_turn) >= bell_after_s:

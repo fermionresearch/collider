@@ -28,6 +28,7 @@ from .client import (
     kv_display_label,
     local_cache_label,
     stop_local_server,
+    unload_other_local_profiles,
 )
 from .config import load_config, load_custom_commands, load_profiles, load_project_instructions
 from .hooks import load_hooks
@@ -509,6 +510,8 @@ def _apply_config(
         args.no_autostart = cfg["no_autostart"]
     if "unload_on_exit" in cfg and isinstance(cfg["unload_on_exit"], bool) and can_set("unload_on_exit"):
         args.unload_on_exit = cfg["unload_on_exit"]
+    if "strata_profile" in cfg and isinstance(cfg["strata_profile"], str) and cfg["strata_profile"].strip():
+        args.strata_profile = cfg["strata_profile"].strip()
     if "effort" in cfg and cfg["effort"] in EFFORT_CHOICES and can_set("effort"):
         args.effort = cfg["effort"]
     if "temp" in cfg and isinstance(cfg["temp"], (int, float)) and can_set("temp"):
@@ -553,7 +556,7 @@ def _apply_config(
 def _cmd_stop(args) -> int:
     client = ColliderClient(base_url=args.base_url, api_key=args.api_key, model=args.model)
     try:
-        res = stop_local_server(client)
+        res = stop_local_server(client, strata_profile=getattr(args, "strata_profile", None))
     finally:
         client.close()
     if getattr(args, "json", False):
@@ -603,6 +606,15 @@ def _cmd_run(args) -> int:
             tool_modules=list(args.tool_module or []),
             mcp_config=args.mcp_config,
         )
+        initial_strata = getattr(args, "strata_profile", None)
+        if (
+            bool(getattr(args, "low_vram", False))
+            and not args.no_autostart
+            and _is_loopback(client.host)
+            and client.status(timeout=1.0) is None
+        ):
+            unload_other_local_profiles(profiles, client.base_url, quiet=bool(prompt_text))
+
         managed_box: dict = {
             "server": ensure_local_server(
                 client,
@@ -612,17 +624,28 @@ def _cmd_run(args) -> int:
                 no_spec=bool(args.no_spec),
                 low_vram=bool(getattr(args, "low_vram", False)),
                 effort=args.effort,
+                strata_profile=initial_strata,
                 quiet=bool(prompt_text),
             )
         }
         managed = managed_box["server"]
+        active_box: dict = {"client": client, "strata_profile": initial_strata}
+
+        def _on_profile_change(new_client: ColliderClient, new_strata: Optional[str]) -> None:
+            active_box["client"] = new_client
+            active_box["strata_profile"] = new_strata
 
         def _on_unload(active_client: ColliderClient) -> str:
             cur_m = managed_box.get("server")
-            if cur_m is not None and cur_m.process is not None and active_client.base_url == client.base_url:
+            if (
+                cur_m is not None
+                and (cur_m.process is not None or cur_m.strata_started)
+                and active_client.base_url == client.base_url
+            ):
                 if cur_m.stop():
                     return "Stopped local server started by Collider; GPU memory freed."
-            res = stop_local_server(active_client)
+            sp = active_box.get("strata_profile") if active_client.base_url == active_box["client"].base_url else initial_strata
+            res = stop_local_server(active_client, strata_profile=sp)
             return str(res.get("message") or "Done.")
 
         def _on_ensure_primary(active_client: ColliderClient) -> Optional[dict]:
@@ -636,6 +659,7 @@ def _cmd_run(args) -> int:
                 no_spec=bool(args.no_spec),
                 low_vram=bool(getattr(args, "low_vram", False)),
                 effort=args.effort,
+                strata_profile=initial_strata,
                 quiet=bool(prompt_text),
             )
             managed_box["server"] = new_m
@@ -666,6 +690,8 @@ def _cmd_run(args) -> int:
             hook_runner=hooks,
             on_unload=_on_unload,
             on_ensure_primary=_on_ensure_primary,
+            on_profile_change=_on_profile_change,
+            strata_profile=initial_strata,
             low_vram=bool(getattr(args, "low_vram", False)),
             test_cmd=getattr(args, "test_cmd", None),
             bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
@@ -691,17 +717,21 @@ def _cmd_run(args) -> int:
                 pass
         stopped_managed = False
         cur_managed = managed_box.get("server") if "managed_box" in locals() else managed
+        exit_client = active_box["client"] if "active_box" in locals() else client
+        exit_strata = active_box["strata_profile"] if "active_box" in locals() else getattr(args, "strata_profile", None)
         try:
-            if cur_managed is not None and cur_managed.process is not None:
+            if cur_managed is not None and (cur_managed.process is not None or cur_managed.strata_started):
                 stopped_managed = bool(cur_managed.stop())
                 if stopped_managed and prompt_text is None and sys.stderr.isatty():
                     print("[collider] Stopped local server (GPU memory freed).", file=sys.stderr, flush=True)
-            elif getattr(args, "unload_on_exit", False):
-                res = stop_local_server(client)
+            if getattr(args, "unload_on_exit", False) and (not stopped_managed or exit_client.base_url != client.base_url):
+                res = stop_local_server(exit_client, strata_profile=exit_strata)
                 if res.get("stopped") and prompt_text is None and sys.stderr.isatty():
                     print(f"[collider] {res.get('message')}", file=sys.stderr, flush=True)
             elif (
-                prompt_text is None
+                not stopped_managed
+                and not getattr(args, "unload_on_exit", False)
+                and prompt_text is None
                 and sys.stderr.isatty()
                 and cur_managed is not None
                 and cur_managed.process is None
@@ -716,6 +746,11 @@ def _cmd_run(args) -> int:
                 )
         except BaseException:
             pass
+        if exit_client is not client:
+            try:
+                exit_client.close()
+            except BaseException:
+                pass
         try:
             client.close()
         except BaseException:

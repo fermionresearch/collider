@@ -31,6 +31,7 @@ from collider_cli.client import (
     ensure_local_server,
     find_local_fermion_pid,
     stop_local_server,
+    unload_other_local_profiles,
 )
 from tests.test_agent_cli import ScriptedServer
 
@@ -422,8 +423,10 @@ class TestGpuUnloadAndShutdown(unittest.TestCase):
 
             inputs = iter(["initial question", "/ask inkling check this", "follow up", "/exit"])
             out = io.StringIO()
-            with mock.patch("collider_cli.agent.stop_local_server", side_effect=lambda c: (events.append(f"stop_alt:{c.base_url}"), {"stopped": True, "message": "Unloaded inkling."})[1]), \
-                 redirect_stdout(out):
+            with mock.patch(
+                "collider_cli.agent.stop_local_server",
+                side_effect=lambda c, **_kw: (events.append(f"stop_alt:{c.base_url}"), {"stopped": True, "message": "Unloaded inkling."})[1],
+            ), redirect_stdout(out):
                 rc = run_agent_session(
                     client,
                     None,
@@ -447,6 +450,117 @@ class TestGpuUnloadAndShutdown(unittest.TestCase):
             txt = out.getvalue()
             self.assertIn("inkling review", txt)
             self.assertIn("continued after reload", txt)
+
+    def test_strata_ensure_stop_and_unload_other_profiles(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        client = ColliderClient(base_url="http://127.0.0.1:8081/v1", model="qwen4-35b-a3b-compact")
+        with mock.patch.object(ColliderClient, "status", side_effect=[None, {"status": "ok", "service": "strata", "max_context": 65536}]), \
+             mock.patch("collider_cli.client.find_strata_command", return_value=["/usr/local/bin/strata"]), \
+             mock.patch("collider_cli.client.subprocess.run", side_effect=fake_run):
+            managed = ensure_local_server(client, autostart=True, strata_profile="qwen4-compact", quiet=True)
+            self.assertTrue(managed.strata_started)
+            self.assertEqual(managed.status["max_context"], 65536)
+            self.assertTrue(managed.stop())
+
+        self.assertEqual(
+            calls,
+            [
+                ["/usr/local/bin/strata", "runtime", "start", "--profile", "qwen4-compact", "--wait", "180"],
+                ["/usr/local/bin/strata", "runtime", "stop", "--profile", "qwen4-compact"],
+            ],
+        )
+
+        # Verify unload_other_local_profiles stops a Strata profile on another port
+        calls.clear()
+        profiles = {
+            "neutrino": {"base_url": "http://127.0.0.1:8000/v1", "model": "neutrino-2"},
+            "qwen4": {"base_url": "http://127.0.0.1:8081/v1", "model": "qwen4-35b-a3b-compact", "strata_profile": "qwen4-compact"},
+        }
+        with mock.patch("collider_cli.client._is_port_open", return_value=True), \
+             mock.patch("collider_cli.client.find_strata_command", return_value=["/usr/local/bin/strata"]), \
+             mock.patch("collider_cli.client.subprocess.run", side_effect=fake_run):
+            unloaded = unload_other_local_profiles(profiles, "http://127.0.0.1:8000/v1", quiet=True)
+        self.assertEqual(len(unloaded), 1)
+        self.assertEqual(unloaded[0]["kind"], "strata")
+        self.assertEqual(calls, [["/usr/local/bin/strata", "runtime", "stop", "--profile", "qwen4-compact"]])
+
+    def test_low_vram_ask_strata_autostarts_and_stops_and_reloads_primary(self):
+        events: list[str] = []
+
+        with ScriptedServer([{"content": "primary reply"}, {"content": "back on primary"}]) as srv1, \
+             ScriptedServer([{"content": "qwen4 second opinion"}]) as srv2:
+            client = ColliderClient(base_url=srv1.base_url, model="neutrino-2")
+            profs = {
+                "qwen4": {
+                    "base_url": srv2.base_url,
+                    "model": "qwen4-35b-a3b-compact",
+                    "effort": "medium",
+                    "strata_profile": "qwen4-compact",
+                    "no_autostart": False,
+                }
+            }
+
+            def fake_unload(c):
+                events.append(f"unload:{c.base_url}")
+                return "Unloaded primary."
+
+            def fake_ensure(c):
+                events.append(f"reload:{c.base_url}")
+                return {"status": "ok", "model": "neutrino-2", "max_seq": 32768}
+
+            def fake_start_strata(prof, c, **_kw):
+                events.append(f"start_strata:{prof}:{c.base_url}")
+                return {"status": "ok", "service": "strata", "max_context": 65536}
+
+            def fake_stop_local(c, strata_profile=None, **_kw):
+                events.append(f"stop_strata:{strata_profile}:{c.base_url}")
+                return {"stopped": True, "kind": "strata", "message": f"Stopped {strata_profile}."}
+
+            # Simulate Strata not yet running when /ask checks alt_client.status()
+            orig_status = ColliderClient.status
+            alt_checked = {"n": 0}
+
+            def fake_status(self_c, timeout=2.0):
+                if self_c.base_url == srv2.base_url and alt_checked["n"] == 0:
+                    alt_checked["n"] += 1
+                    return None
+                return orig_status(self_c, timeout=timeout)
+
+            inputs = iter(["hello", "/ask qwen4 review this", "next turn", "/exit"])
+            out = io.StringIO()
+            with mock.patch.object(ColliderClient, "status", fake_status), \
+                 mock.patch("collider_cli.agent.start_strata_profile", side_effect=fake_start_strata), \
+                 mock.patch("collider_cli.agent.stop_local_server", side_effect=fake_stop_local), \
+                 redirect_stdout(out):
+                rc = run_agent_session(
+                    client,
+                    None,
+                    profiles=profs,
+                    interactive=True,
+                    low_vram=True,
+                    on_unload=fake_unload,
+                    on_ensure_primary=fake_ensure,
+                    input_fn=lambda _p="": next(inputs),
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                events,
+                [
+                    f"unload:{srv1.base_url}",
+                    f"start_strata:qwen4-compact:{srv2.base_url}",
+                    f"stop_strata:qwen4-compact:{srv2.base_url}",
+                    f"reload:{srv1.base_url}",
+                ],
+            )
+            txt = out.getvalue()
+            self.assertIn("qwen4 second opinion", txt)
+            self.assertIn("back on primary", txt)
 
 
 if __name__ == "__main__":

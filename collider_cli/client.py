@@ -558,15 +558,17 @@ def _make_linux_pdeathsig_preexec(parent_pid: int) -> Optional[Callable[[], None
 
 @dataclass
 class ManagedServer:
-    """Handle for a `fermion serve` child process spawned automatically by Collider."""
+    """Handle for a `fermion serve` child process or Strata runtime started automatically by Collider."""
 
     process: Optional[subprocess.Popen]
     status: Dict[str, Any]
     log_path: Optional[str] = None
+    strata_profile: Optional[str] = None
+    strata_started: bool = False
     _atexit_registered: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.process is not None:
+        if self.process is not None or (self.strata_started and self.strata_profile):
             try:
                 atexit.register(self.stop)
                 self._atexit_registered = True
@@ -576,7 +578,7 @@ class ManagedServer:
     def stop(self) -> bool:
         """Stop the server Collider started (and anything it spawned). Safe to call more than once.
 
-        Returns True if a live child process was stopped.
+        Returns True if a live child process or Strata runtime was stopped.
         """
         if self._atexit_registered:
             self._atexit_registered = False
@@ -584,6 +586,11 @@ class ManagedServer:
                 atexit.unregister(self.stop)
             except Exception:
                 pass
+        if self.strata_started and self.strata_profile:
+            prof = self.strata_profile
+            self.strata_started = False
+            res = stop_strata_profile(prof)
+            return bool(res.get("stopped"))
         proc = self.process
         if proc is None or proc.poll() is not None:
             return False
@@ -707,14 +714,172 @@ def find_local_fermion_pid(port: int) -> Optional[int]:
     return None
 
 
+def find_strata_command() -> Optional[List[str]]:
+    """Locate the `strata` CLI command on PATH or in `~/.local/bin`."""
+    exe = shutil.which("strata")
+    if exe:
+        return [exe]
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "strata")
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return [cand]
+    return None
+
+
+def start_strata_profile(
+    profile_name: str,
+    client: ColliderClient,
+    *,
+    quiet: bool = False,
+    wait_s: int = 180,
+    check_first: bool = True,
+) -> Dict[str, Any]:
+    """Start a saved Strata profile via `strata runtime start --profile <name>` and wait until ready."""
+    if check_first:
+        st = client.status(timeout=1.5)
+        if st is not None:
+            return st
+    strata_cmd = find_strata_command()
+    if not strata_cmd:
+        raise RuntimeError(
+            f"No server is running at {client.base_url} and the `strata` CLI was not found on PATH."
+        )
+    if not quiet:
+        print(
+            f"[collider] Starting Strata profile `{profile_name}` on {client.base_url} ...",
+            file=sys.stderr,
+            flush=True,
+        )
+    try:
+        proc = subprocess.run(
+            [*strata_cmd, "runtime", "start", "--profile", profile_name, "--wait", str(int(wait_s))],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=float(wait_s) + 30.0,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Timed out waiting for Strata profile `{profile_name}` to start.") from None
+    except OSError as exc:
+        raise RuntimeError(f"Could not run `strata runtime start`: {exc}") from None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"`strata runtime start --profile {profile_name}` failed (exit {proc.returncode})"
+            + (f": {detail[:400]}" if detail else ".")
+        )
+    st = client.status(timeout=3.0)
+    if st is None:
+        raise RuntimeError(
+            f"Strata profile `{profile_name}` started but {client.base_url} did not respond."
+        )
+    return st
+
+
+def stop_strata_profile(profile_name: str, *, timeout: float = 40.0) -> Dict[str, Any]:
+    """Stop a running saved Strata profile via `strata runtime stop --profile <name>`."""
+    strata_cmd = find_strata_command()
+    if not strata_cmd:
+        return {
+            "stopped": False,
+            "kind": "strata",
+            "profile": profile_name,
+            "message": "Strata CLI not found on PATH.",
+        }
+    try:
+        proc = subprocess.run(
+            [*strata_cmd, "runtime", "stop", "--profile", profile_name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "stopped": False,
+            "kind": "strata",
+            "profile": profile_name,
+            "message": f"Failed to stop Strata profile `{profile_name}`: {exc}",
+        }
+    out = (proc.stdout or proc.stderr or "").strip()
+    low = out.lower()
+    if proc.returncode == 0 and "not running" not in low:
+        return {
+            "stopped": True,
+            "kind": "strata",
+            "profile": profile_name,
+            "message": f"Stopped Strata profile `{profile_name}`; GPU memory freed.",
+        }
+    return {
+        "stopped": False,
+        "kind": "strata",
+        "profile": profile_name,
+        "message": out or f"Strata profile `{profile_name}` was not running.",
+    }
+
+
+def _detect_strata_profile_for_client(client: ColliderClient) -> Optional[str]:
+    """If `client` points at a running local Strata server, identify its saved profile name."""
+    st = client.status(timeout=1.0)
+    if not isinstance(st, dict) or str(st.get("service") or "").lower() != "strata":
+        return None
+    strata_cmd = find_strata_command()
+    if not strata_cmd:
+        return None
+    try:
+        proc = subprocess.run(
+            [*strata_cmd, "profile", "list", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads(proc.stdout or "{}")
+        profiles = data.get("profiles") if isinstance(data, dict) else None
+        if not isinstance(profiles, list):
+            return None
+    except Exception:
+        return None
+    target_port = int(client.port)
+    for item in profiles:
+        pname = item.get("name") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+        if not pname:
+            continue
+        try:
+            sp = subprocess.run(
+                [*strata_cmd, "runtime", "status", "--profile", str(pname), "--json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if sp.returncode != 0:
+                continue
+            sdata = json.loads(sp.stdout or "{}")
+            api_url = str(sdata.get("api_url") or "")
+            parsed = urllib.parse.urlparse(api_url)
+            if parsed.port == target_port and str(sdata.get("state") or "").lower() not in ("", "stopped"):
+                return str(pname)
+        except Exception:
+            continue
+    return None
+
+
 def stop_local_server(
     client: ColliderClient,
     *,
     stop_fermion: bool = True,
     unload_ollama: bool = True,
     unload_llama: bool = True,
+    unload_strata: bool = True,
+    strata_profile: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Stop a running local `fermion serve`, unload Ollama models, or unload llama-server router models.
+    """Stop a running local `fermion serve` or Strata runtime, or unload Ollama / llama-server models.
 
     Only operates on loopback addresses (`127.0.0.1`, `localhost`, `::1`).
     """
@@ -724,6 +889,11 @@ def stop_local_server(
             "kind": "remote",
             "message": f"Refusing to stop non-local server at {client.base_url}.",
         }
+
+    if unload_strata and strata_profile:
+        s_res = stop_strata_profile(strata_profile)
+        if s_res.get("stopped"):
+            return s_res
 
     if stop_fermion:
         pid = find_local_fermion_pid(client.port)
@@ -858,11 +1028,62 @@ def stop_local_server(
                     "message": f"No llama-server models were loaded on {client.base_url}.",
                 }
 
+    if unload_strata and not strata_profile and _is_port_open(client.host, client.port):
+        detected_sp = _detect_strata_profile_for_client(client)
+        if detected_sp:
+            s_res = stop_strata_profile(detected_sp)
+            if s_res.get("stopped"):
+                return s_res
+
     return {
         "stopped": False,
         "kind": "none",
-        "message": f"No managed local fermion, Ollama, or llama-server model found at {client.base_url}.",
+        "message": f"No managed local fermion, Strata, Ollama, or llama-server model found at {client.base_url}.",
     }
+
+
+def unload_other_local_profiles(
+    profiles: Dict[str, Dict[str, Any]],
+    target_base_url: str,
+    *,
+    quiet: bool = False,
+) -> List[Dict[str, Any]]:
+    """In low-VRAM mode, unload/stop any OTHER configured local profile holding GPU VRAM."""
+    target_norm = normalize_base_url(target_base_url)
+    seen: set[tuple[str, str]] = set()
+    results: List[Dict[str, Any]] = []
+    for pname, pcfg in (profiles or {}).items():
+        if not isinstance(pcfg, dict):
+            continue
+        raw_base = str(pcfg.get("base_url") or "").strip()
+        if not raw_base:
+            continue
+        norm_base = normalize_base_url(raw_base)
+        if norm_base == target_norm:
+            continue
+        sp = str(pcfg.get("strata_profile") or "").strip() or None
+        dedup_key = (norm_base, sp or "")
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        c = ColliderClient(
+            base_url=norm_base,
+            api_key=str(pcfg.get("api_key") or DEFAULT_API_KEY),
+            model=str(pcfg.get("model") or DEFAULT_MODEL),
+        )
+        try:
+            if not _is_loopback(c.host):
+                continue
+            if not _is_port_open(c.host, c.port) and find_local_fermion_pid(c.port) is None:
+                continue
+            res = stop_local_server(c, strata_profile=sp)
+            if res.get("stopped"):
+                results.append(res)
+                if not quiet:
+                    print(f"[collider] GPU swap ({pname}): {res.get('message')}", file=sys.stderr, flush=True)
+        finally:
+            c.close()
+    return results
 
 
 def _is_port_open(host: str, port: int) -> bool:
@@ -939,17 +1160,27 @@ def ensure_local_server(
     no_spec: bool = False,
     low_vram: bool = False,
     effort: str = "medium",
+    strata_profile: Optional[str] = None,
     quiet: bool = False,
     startup_timeout: float = 1800.0,
 ) -> ManagedServer:
-    """Connect to a running OpenAI server or auto-spawn `fermion serve neutrino-2`.
+    """Connect to a running OpenAI server or auto-spawn `fermion serve` / Strata runtime.
 
     The first start downloads the model weights, so the wait is long; it ends early if the
     server process exits, and Ctrl-C stops the half-started server.
     """
     st = client.status(timeout=1.5)
     if st is not None:
-        return ManagedServer(process=None, status=st)
+        return ManagedServer(process=None, status=st, strata_profile=strata_profile, strata_started=False)
+
+    if strata_profile:
+        if not autostart or not _is_loopback(client.host):
+            raise RuntimeError(
+                f"No Strata server responding at {client.base_url}.\n"
+                f"Start it with:\n  strata runtime start --profile {strata_profile}"
+            )
+        st = start_strata_profile(strata_profile, client, quiet=quiet, check_first=False)
+        return ManagedServer(process=None, status=st, strata_profile=strata_profile, strata_started=True)
 
     if not autostart or not _is_loopback(client.host):
         raise RuntimeError(
