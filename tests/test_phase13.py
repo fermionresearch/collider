@@ -227,6 +227,51 @@ class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
             # 3. Full 6KB new test file reaches the final line without mid-file truncation
             self.assertIn("FINAL_ASSERTION_LINE", handoff)
 
+    def test_ask_empty_content_with_thinking_prints_fallback_and_uses_larger_budget(self):
+        captured: dict = {}
+
+        def fake_stream(self_c, **kw):
+            captured["max_tokens"] = kw.get("max_tokens")
+            if kw.get("on_thinking"):
+                kw["on_thinking"]("checking diff carefully")
+            return {
+                "thinking": "checking diff carefully — found one edge case in parser",
+                "content": "",
+                "tool_calls": [],
+                "finish_reason": "length",
+                "stats": {},
+                "usage": {},
+                "stuck": None,
+                "ttft_s": 0.1,
+                "total_s": 0.2,
+            }
+
+        with ScriptedServer([{"content": "primary answer"}]) as srv1:
+            client = ColliderClient(base_url=srv1.base_url, model="qwen4")
+            profs = {"inkling": {"base_url": srv1.base_url, "model": "inkling-2-mini", "effort": "none", "no_autostart": True}}
+            inputs = iter(["do work", "/ask inkling check", "/exit"])
+            out = io.StringIO()
+            orig_stream = ColliderClient.stream_chat_completion
+
+            def dispatch_stream(self_c, **kw):
+                if self_c.model == "inkling-2-mini":
+                    return fake_stream(self_c, **kw)
+                return orig_stream(self_c, **kw)
+
+            with mock.patch.object(ColliderClient, "stream_chat_completion", dispatch_stream), redirect_stdout(out):
+                rc = run_agent_session(
+                    client,
+                    None,
+                    profiles=profs,
+                    interactive=True,
+                    input_fn=lambda _p="": next(inputs),
+                )
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(captured.get("max_tokens", 0), 6144)
+            txt = out.getvalue()
+            self.assertIn("hit max_tokens while thinking", txt)
+            self.assertIn("found one edge case in parser", txt)
+
     def test_undo_list_previews_checkpoints_without_reverting(self):
         with tempfile.TemporaryDirectory() as td:
             reg = ToolRegistry()

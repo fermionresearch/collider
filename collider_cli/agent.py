@@ -3791,6 +3791,23 @@ def run_agent_session(
                             f"\n{session.theme.style(session.theme.accent, f'◆ Second opinion ({target_prof} · {alt_model})', color)}"
                         )
                         alt_md = MarkdownStreamer(sys.stdout.write, enabled=(not session.raw_output and color), theme=session.theme)
+                        alt_state = {"thinking_shown": False, "content_started": False, "t0": time.perf_counter()}
+
+                        def _on_alt_thinking(_chunk: str) -> None:
+                            if not alt_state["thinking_shown"] and interactive:
+                                alt_state["thinking_shown"] = True
+                                sys.stdout.write(_c(DIM, "  ┊ reviewing…", color) + "\r")
+                                sys.stdout.flush()
+
+                        def _on_alt_content(chunk: str) -> None:
+                            if not alt_state["content_started"]:
+                                alt_state["content_started"] = True
+                                if alt_state["thinking_shown"] and interactive:
+                                    dt_t = time.perf_counter() - alt_state["t0"]
+                                    sys.stdout.write(_c(DIM, f"  └ thought for {dt_t:.1f}s   \n", color))
+                                    sys.stdout.flush()
+                            alt_md.feed(chunk)
+
                         alt_res = alt_client.stream_chat_completion(
                             messages=[
                                 {
@@ -3805,12 +3822,38 @@ def run_agent_session(
                             tools=None,
                             effort=alt_effort,
                             temperature=0.3,
-                            max_tokens=2048,
-                            on_content=lambda chunk: alt_md.feed(chunk),
+                            max_tokens=6144,
+                            on_thinking=_on_alt_thinking,
+                            on_content=_on_alt_content,
                         )
                         alt_md.flush()
-                        if alt_res.get("content") and not str(alt_res["content"]).endswith("\n"):
-                            sys.stdout.write("\n")
+                        alt_content = str(alt_res.get("content") or "")
+                        alt_thinking = str(alt_res.get("thinking") or "").strip()
+                        if alt_content:
+                            if not alt_content.endswith("\n"):
+                                sys.stdout.write("\n")
+                        elif alt_thinking:
+                            if alt_state["thinking_shown"] and interactive:
+                                sys.stdout.write("\n")
+                            print(
+                                _c(
+                                    YELLOW,
+                                    f"  (Model hit max_tokens while thinking [finish={alt_res.get('finish_reason') or 'length'}]; showing reasoning tail:)",
+                                    color,
+                                )
+                            )
+                            tail_th = alt_thinking[-2400:]
+                            if len(alt_thinking) > 2400:
+                                tail_th = "...\n" + tail_th
+                            print(tail_th)
+                        else:
+                            print(
+                                _c(
+                                    YELLOW,
+                                    f"  (No response content returned by {target_prof}; finish={alt_res.get('finish_reason') or 'unknown'})",
+                                    color,
+                                )
+                            )
                         sys.stdout.flush()
                     except Exception as exc:
                         print(_c(RED, f"✗ Second opinion failed ({target_prof} @ {alt_base}): {exc}", color))
