@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from collider_cli.agent import AgentSession
+from collider_cli.agent import AgentSession, run_agent_session
 from collider_cli.cli import build_parser, main
 from collider_cli.client import (
     ColliderClient,
@@ -32,6 +32,7 @@ from collider_cli.client import (
     find_local_fermion_pid,
     stop_local_server,
 )
+from tests.test_agent_cli import ScriptedServer
 
 
 def _free_port() -> int:
@@ -338,6 +339,114 @@ class TestGpuUnloadAndShutdown(unittest.TestCase):
             or AgentSession.DROPPED_NOTE in str(m.get("content") or "")
         ]
         self.assertGreaterEqual(len(compacted_markers), 1)
+
+    def test_stop_local_server_unloads_llama_router_models(self):
+        unloaded: list[dict] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/models":
+                    body = json.dumps({
+                        "data": [
+                            {"id": "inkling-2-mini", "status": {"value": "loaded"}},
+                            {"id": "gemma-4-26b-a4b", "status": {"value": "unloaded"}},
+                        ]
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or "0")
+                obj = json.loads(self.rfile.read(ln).decode("utf-8"))
+                if self.path == "/models/unload":
+                    unloaded.append(obj)
+                    body = json.dumps({"success": True}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class _Reuse(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = _Reuse(("127.0.0.1", 0), Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            client = ColliderClient(base_url=f"http://127.0.0.1:{port}/v1", model="inkling-2-mini")
+            res = stop_local_server(client, stop_fermion=False, unload_ollama=False, unload_llama=True)
+            self.assertTrue(res["stopped"])
+            self.assertEqual(res["kind"], "llama")
+            self.assertEqual(res["models"], ["inkling-2-mini"])
+            self.assertEqual(unloaded, [{"model": "inkling-2-mini"}])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_low_vram_ask_hot_swaps_primary_and_reloads_on_next_turn(self):
+        events: list[str] = []
+
+        with ScriptedServer([{"content": "first reply"}, {"content": "continued after reload"}]) as srv1, \
+             ScriptedServer([{"content": "inkling review"}]) as srv2:
+            client = ColliderClient(base_url=srv1.base_url, model="neutrino-2")
+            profs = {
+                "inkling": {
+                    "base_url": srv2.base_url,
+                    "model": "inkling-2-mini",
+                    "effort": "none",
+                }
+            }
+
+            def fake_unload(c):
+                events.append(f"unload:{c.base_url}")
+                return "Unloaded primary."
+
+            def fake_ensure(c):
+                events.append(f"reload:{c.base_url}")
+                return {"status": "ok", "model": "neutrino-2", "max_seq": 32768}
+
+            inputs = iter(["initial question", "/ask inkling check this", "follow up", "/exit"])
+            out = io.StringIO()
+            with mock.patch("collider_cli.agent.stop_local_server", side_effect=lambda c: (events.append(f"stop_alt:{c.base_url}"), {"stopped": True, "message": "Unloaded inkling."})[1]), \
+                 redirect_stdout(out):
+                rc = run_agent_session(
+                    client,
+                    None,
+                    profiles=profs,
+                    interactive=True,
+                    low_vram=True,
+                    on_unload=fake_unload,
+                    on_ensure_primary=fake_ensure,
+                    input_fn=lambda _p="": next(inputs),
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                events,
+                [
+                    f"unload:{srv1.base_url}",
+                    f"stop_alt:{srv2.base_url}",
+                    f"reload:{srv1.base_url}",
+                ],
+            )
+            txt = out.getvalue()
+            self.assertIn("inkling review", txt)
+            self.assertIn("continued after reload", txt)
 
 
 if __name__ == "__main__":

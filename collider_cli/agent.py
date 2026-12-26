@@ -20,7 +20,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .client import ColliderClient, stop_local_server
+from .client import ColliderClient, _is_loopback, stop_local_server
 from .config import CustomCommand, save_user_config_updates, user_config_path
 from .hooks import HookRunner
 from .markdown import MarkdownStreamer
@@ -2803,6 +2803,8 @@ def run_agent_session(
     theme: str = "default",
     hook_runner: Optional[HookRunner] = None,
     on_unload: Optional[Callable[[ColliderClient], str]] = None,
+    on_ensure_primary: Optional[Callable[[ColliderClient], Optional[dict]]] = None,
+    low_vram: bool = False,
     test_cmd: Optional[str] = None,
     bell_after_s: float = 15.0,
     max_steps: int = 50,
@@ -2869,6 +2871,8 @@ def run_agent_session(
 
     profs = dict(profiles or {})
     cur_profile = active_profile
+    primary_base_url = client.base_url
+    primary_unloaded = False
     custom_cmds = dict(custom_commands or {})
     model_cache: Dict[str, Any] = {"base_url": "", "ts": 0.0, "ids": []}
 
@@ -3167,9 +3171,32 @@ def run_agent_session(
                         avail = ", ".join(sorted(profs)) or "none"
                         print(_c(RED, f"✗ Unknown profile {target_prof!r}. Available: {avail}", color))
                         continue
+                    prev_client = session.client
+                    target_base = str(profs[target_prof].get("base_url") or prev_client.base_url)
+                    if low_vram and target_base != prev_client.base_url and _is_loopback(prev_client.host):
+                        if interactive:
+                            print(_c(DIM, "  [GPU swap: unloading previous model to free VRAM...]", color), flush=True)
+                        if on_unload is not None:
+                            on_unload(prev_client)
+                        else:
+                            stop_local_server(prev_client)
+                        if prev_client.base_url == primary_base_url:
+                            primary_unloaded = True
+                        time.sleep(0.25)
                     info = session.switch_profile(target_prof, profs[target_prof])
                     cur_profile = target_prof
                     model_cache["ts"] = 0.0
+                    if session.client.base_url == primary_base_url and not info.get("status") and on_ensure_primary is not None:
+                        st_re = on_ensure_primary(session.client)
+                        if st_re:
+                            info["status"] = st_re
+                            primary_unloaded = False
+                            try:
+                                ctx_re = int(st_re.get("max_seq") or st_re.get("context_window") or 0) or None
+                                if ctx_re:
+                                    session.context_window = ctx_re
+                            except (TypeError, ValueError):
+                                pass
                     live_note = "reachable" if info.get("status") else "not responding yet"
                     print(
                         _c(
@@ -3467,6 +3494,22 @@ def run_agent_session(
                             continue
                         ask_user_msg = f"Review this {lbl_err} concisely:\n\n```diff\n{diff_txt}\n```"
                     alt_client = ColliderClient(base_url=alt_base, api_key=alt_key, model=alt_model)
+                    swapped_gpu = bool(
+                        low_vram
+                        and alt_client.base_url != session.client.base_url
+                        and _is_loopback(session.client.host)
+                        and _is_loopback(alt_client.host)
+                    )
+                    if swapped_gpu:
+                        if interactive:
+                            print(_c(DIM, f"  [GPU swap: unloading {session.client.model} to free VRAM for {target_prof}...]", color), flush=True)
+                        if on_unload is not None:
+                            on_unload(session.client)
+                        else:
+                            stop_local_server(session.client)
+                        if session.client.base_url == primary_base_url:
+                            primary_unloaded = True
+                        time.sleep(0.3)
                     try:
                         print(
                             f"\n{session.theme.style(session.theme.accent, f'◆ Second opinion ({target_prof} · {alt_model})', color)}"
@@ -3490,6 +3533,14 @@ def run_agent_session(
                     except Exception as exc:
                         print(_c(RED, f"✗ Second opinion failed ({target_prof} @ {alt_base}): {exc}", color))
                     finally:
+                        if swapped_gpu:
+                            u_res = stop_local_server(alt_client)
+                            if interactive:
+                                note_u = u_res.get("message") if u_res.get("stopped") else f"Finished {target_prof}"
+                                print(
+                                    _c(DIM, f"  [GPU swap: {note_u} Primary model will reload on your next prompt.]", color),
+                                    flush=True,
+                                )
                         alt_client.close()
                     continue
                 if cmd == "/context":
@@ -3624,6 +3675,8 @@ def run_agent_session(
                         if on_unload is not None
                         else str(stop_local_server(session.client).get("message") or "Done.")
                     )
+                    if session.client.base_url == primary_base_url:
+                        primary_unloaded = True
                     print(_c(GREEN, f"✓ {msg}", color))
                     continue
                 if cmd == "/status":
@@ -3761,6 +3814,18 @@ def run_agent_session(
                     continue
 
             try:
+                if primary_unloaded and session.client.base_url == primary_base_url and on_ensure_primary is not None:
+                    if interactive:
+                        print(_c(DIM, f"  [GPU swap: reloading {session.client.model} onto GPU...]", color), flush=True)
+                    st_re = on_ensure_primary(session.client)
+                    primary_unloaded = False
+                    if isinstance(st_re, dict):
+                        try:
+                            ctx_re = int(st_re.get("max_seq") or st_re.get("context_window") or 0) or None
+                            if ctx_re:
+                                session.context_window = ctx_re
+                        except (TypeError, ValueError):
+                            pass
                 t_turn = time.perf_counter()
                 session.run_turn(text, interactive=interactive)
                 if interactive and bell_after_s > 0 and (time.perf_counter() - t_turn) >= bell_after_s:

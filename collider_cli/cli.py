@@ -603,23 +603,43 @@ def _cmd_run(args) -> int:
             tool_modules=list(args.tool_module or []),
             mcp_config=args.mcp_config,
         )
-        managed = ensure_local_server(
-            client,
-            autostart=(not args.no_autostart),
-            kv=args.kv,
-            ctx=args.ctx,
-            no_spec=bool(args.no_spec),
-            low_vram=bool(getattr(args, "low_vram", False)),
-            effort=args.effort,
-            quiet=bool(prompt_text),
-        )
+        managed_box: dict = {
+            "server": ensure_local_server(
+                client,
+                autostart=(not args.no_autostart),
+                kv=args.kv,
+                ctx=args.ctx,
+                no_spec=bool(args.no_spec),
+                low_vram=bool(getattr(args, "low_vram", False)),
+                effort=args.effort,
+                quiet=bool(prompt_text),
+            )
+        }
+        managed = managed_box["server"]
 
         def _on_unload(active_client: ColliderClient) -> str:
-            if managed is not None and managed.process is not None and active_client.base_url == client.base_url:
-                if managed.stop():
+            cur_m = managed_box.get("server")
+            if cur_m is not None and cur_m.process is not None and active_client.base_url == client.base_url:
+                if cur_m.stop():
                     return "Stopped local server started by Collider; GPU memory freed."
             res = stop_local_server(active_client)
             return str(res.get("message") or "Done.")
+
+        def _on_ensure_primary(active_client: ColliderClient) -> Optional[dict]:
+            if args.no_autostart or active_client.base_url != client.base_url:
+                return active_client.status(timeout=1.5)
+            new_m = ensure_local_server(
+                active_client,
+                autostart=True,
+                kv=args.kv,
+                ctx=args.ctx,
+                no_spec=bool(args.no_spec),
+                low_vram=bool(getattr(args, "low_vram", False)),
+                effort=args.effort,
+                quiet=bool(prompt_text),
+            )
+            managed_box["server"] = new_m
+            return new_m.status
 
         return run_agent_session(
             client,
@@ -645,6 +665,8 @@ def _cmd_run(args) -> int:
             theme=str(getattr(args, "theme", "default") or "default"),
             hook_runner=hooks,
             on_unload=_on_unload,
+            on_ensure_primary=_on_ensure_primary,
+            low_vram=bool(getattr(args, "low_vram", False)),
             test_cmd=getattr(args, "test_cmd", None),
             bell_after_s=float(getattr(args, "bell_after_s", 15.0)),
             max_steps=max(1, int(getattr(args, "max_steps", 50) or 50)),
@@ -668,9 +690,10 @@ def _cmd_run(args) -> int:
             except BaseException:
                 pass
         stopped_managed = False
+        cur_managed = managed_box.get("server") if "managed_box" in locals() else managed
         try:
-            if managed is not None and managed.process is not None:
-                stopped_managed = bool(managed.stop())
+            if cur_managed is not None and cur_managed.process is not None:
+                stopped_managed = bool(cur_managed.stop())
                 if stopped_managed and prompt_text is None and sys.stderr.isatty():
                     print("[collider] Stopped local server (GPU memory freed).", file=sys.stderr, flush=True)
             elif getattr(args, "unload_on_exit", False):
@@ -680,8 +703,8 @@ def _cmd_run(args) -> int:
             elif (
                 prompt_text is None
                 and sys.stderr.isatty()
-                and managed is not None
-                and managed.process is None
+                and cur_managed is not None
+                and cur_managed.process is None
                 and _is_loopback(client.host)
                 and find_local_fermion_pid(client.port) is not None
             ):

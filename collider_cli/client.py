@@ -712,8 +712,9 @@ def stop_local_server(
     *,
     stop_fermion: bool = True,
     unload_ollama: bool = True,
+    unload_llama: bool = True,
 ) -> Dict[str, Any]:
-    """Stop a running local `fermion serve` or unload Ollama models from GPU memory.
+    """Stop a running local `fermion serve`, unload Ollama models, or unload llama-server router models.
 
     Only operates on loopback addresses (`127.0.0.1`, `localhost`, `::1`).
     """
@@ -817,10 +818,50 @@ def stop_local_server(
                 "message": f"No Ollama models were loaded on {client.base_url}.",
             }
 
+    if unload_llama:
+        # llama.cpp router mode (`llama-server --models-preset ...`) exposes GET /models and POST /models/unload
+        models_info = client.get_json("/models", timeout=1.0)
+        if not isinstance(models_info, dict):
+            models_info = client.get_json(client._v1_path("/models"), timeout=1.0)
+        if isinstance(models_info, dict) and isinstance(models_info.get("data"), list):
+            loaded_ids: List[str] = []
+            is_router = False
+            for m in models_info["data"]:
+                if not isinstance(m, dict):
+                    continue
+                st_obj = m.get("status")
+                if isinstance(st_obj, dict):
+                    is_router = True
+                    if str(st_obj.get("value") or "").lower() in ("loaded", "loading"):
+                        mid = str(m.get("id") or "").strip()
+                        if mid and mid not in loaded_ids:
+                            loaded_ids.append(mid)
+            if not loaded_ids and is_router and client.model:
+                loaded_ids.append(client.model)
+            if is_router:
+                unloaded_l: List[str] = []
+                for mid in loaded_ids:
+                    res_u = client.post_json("/models/unload", {"model": mid}, timeout=10.0)
+                    if res_u is not None:
+                        unloaded_l.append(mid)
+                if unloaded_l:
+                    return {
+                        "stopped": True,
+                        "kind": "llama",
+                        "models": unloaded_l,
+                        "message": f"Unloaded llama-server model(s) from GPU: {', '.join(unloaded_l)}.",
+                    }
+                return {
+                    "stopped": False,
+                    "kind": "llama",
+                    "models": [],
+                    "message": f"No llama-server models were loaded on {client.base_url}.",
+                }
+
     return {
         "stopped": False,
         "kind": "none",
-        "message": f"No managed local fermion or Ollama model found at {client.base_url}.",
+        "message": f"No managed local fermion, Ollama, or llama-server model found at {client.base_url}.",
     }
 
 
