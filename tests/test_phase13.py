@@ -1,0 +1,211 @@
+"""Phase 13 tests: /test loop, /ask cross-profile second opinion, /review --staged, /undo --list, /sessions search."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from collider_cli.agent import (
+    AgentSession,
+    detect_test_command,
+    gather_git_diff,
+    run_agent_session,
+)
+from collider_cli.client import ColliderClient
+from collider_cli.sessions import save_session, search_sessions
+from collider_cli.tools import ToolRegistry, register_builtin_tools
+from tests.test_agent_cli import ScriptedServer
+
+
+class TestPhase13TestLoopAndReview(unittest.TestCase):
+    def test_detect_test_command_for_node_python_and_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            self.assertEqual(detect_test_command(td, "custom-runner"), "custom-runner")
+            self.assertIsNone(detect_test_command(td))
+            (p / "package.json").write_text(json.dumps({"scripts": {"test": "node tests/run.cjs"}}), encoding="utf-8")
+            self.assertEqual(detect_test_command(td), "npm test")
+            (p / "package.json").unlink()
+            (p / "tests").mkdir()
+            (p / "tests" / "test_sample.py").write_text("", encoding="utf-8")
+            self.assertEqual(detect_test_command(td), "python3 -m unittest discover -s tests")
+
+    def test_repl_test_command_pass_and_fail_to_fix_flow(self):
+        with tempfile.TemporaryDirectory() as td:
+            replies = [{"content": "Fixed the failing test."}]
+            old_cwd = os.getcwd()
+            os.chdir(td)
+            try:
+                with ScriptedServer(replies) as srv:
+                    client = ColliderClient(base_url=srv.base_url)
+                    inputs = iter([
+                        "/test python3 -c 'print(\"ALL_OK\")'",
+                        "/test python3 -c 'import sys; print(\"BOOM_ERR\"); sys.exit(1)'",
+                        "y",
+                        "/exit",
+                    ])
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = run_agent_session(
+                            client,
+                            None,
+                            interactive=True,
+                            input_fn=lambda _p="": next(inputs),
+                        )
+                    self.assertEqual(rc, 0)
+                    txt = out.getvalue()
+                    self.assertIn("Tests passed", txt)
+                    self.assertIn("Tests failed", txt)
+                    self.assertIn("Fixed the failing test.", txt)
+                    bodies = srv.chat_bodies()
+                    self.assertEqual(len(bodies), 1)
+                    self.assertIn("BOOM_ERR", bodies[0]["messages"][-1]["content"])
+            finally:
+                os.chdir(old_cwd)
+
+    def test_gather_git_diff_staged_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=td, check=True)
+            f1 = Path(td) / "staged.txt"
+            f2 = Path(td) / "unstaged.txt"
+            f1.write_text("v1\n", encoding="utf-8")
+            f2.write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=td, check=True)
+            f1.write_text("v2-staged\n", encoding="utf-8")
+            f2.write_text("v2-unstaged\n", encoding="utf-8")
+            subprocess.run(["git", "add", "staged.txt"], cwd=td, check=True)
+
+            diff, lbl = gather_git_diff(td, ref="--staged")
+            self.assertIsNotNone(diff)
+            self.assertIn("staged", lbl)
+            self.assertIn("v2-staged", diff)
+            self.assertNotIn("v2-unstaged", diff)
+
+
+class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
+    def test_ask_queries_secondary_profile_without_mutating_active_session(self):
+        primary_replies = [{"content": "Primary plan: delete everything."}]
+        reviewer_replies = [{"content": "Second opinion: do NOT delete everything."}]
+        with ScriptedServer(primary_replies) as srv1, ScriptedServer(reviewer_replies) as srv2:
+            client = ColliderClient(base_url=srv1.base_url, model="neutrino-2")
+            profs = {
+                "reviewer": {
+                    "base_url": srv2.base_url,
+                    "model": "gemma-4-26b-a4b",
+                    "effort": "none",
+                }
+            }
+            inputs = iter(["give me a plan", "/ask reviewer Check for risks", "/exit"])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = run_agent_session(
+                    client,
+                    None,
+                    profiles=profs,
+                    interactive=True,
+                    input_fn=lambda _p="": next(inputs),
+                )
+            self.assertEqual(rc, 0)
+            txt = out.getvalue()
+            self.assertIn("Second opinion (reviewer · gemma-4-26b-a4b)", txt)
+            self.assertIn("do NOT delete everything", txt)
+            # Active client stayed on primary server
+            self.assertEqual(client.base_url, srv1.base_url)
+            self.assertEqual(len(srv2.chat_bodies()), 1)
+            self.assertIn("Primary plan: delete everything.", srv2.chat_bodies()[0]["messages"][-1]["content"])
+
+    def test_undo_list_previews_checkpoints_without_reverting(self):
+        with tempfile.TemporaryDirectory() as td:
+            reg = ToolRegistry()
+            register_builtin_tools(reg, include_extra=False)
+            replies = [
+                {"tool_calls": [{"id": "w1", "name": "write_file", "arguments": json.dumps({"path": "note.txt", "content": "hello\n"})}]},
+                {"content": "created note.txt"},
+            ]
+            old_cwd = os.getcwd()
+            os.chdir(td)
+            try:
+                with ScriptedServer(replies) as srv:
+                    client = ColliderClient(base_url=srv.base_url)
+                    inputs = iter(["create note.txt", "/undo --list", "/exit"])
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = run_agent_session(
+                            client,
+                            reg,
+                            interactive=True,
+                            input_fn=lambda _p="": next(inputs),
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertIn("Undo checkpoints (1", out.getvalue())
+                    self.assertIn("created note.txt", out.getvalue())
+                    # File must still exist because --list only previews!
+                    self.assertTrue((Path(td) / "note.txt").is_file())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_search_sessions_and_repl_sessions_search(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"FERMION_HOME": td}):
+                save_session(
+                    [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "Investigate NEON_VEIL playwright smoke tests"},
+                        {"role": "assistant", "content": "Wired Chromium smoke tests into CI."},
+                    ],
+                    cwd=td,
+                    model="neutrino-2",
+                    name="neon-veil-ci",
+                )
+                save_session(
+                    [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "Fix unrelated Rust compiler warning"},
+                        {"role": "assistant", "content": "Done."},
+                    ],
+                    cwd=td,
+                    model="neutrino-2",
+                    name="rust-fix",
+                )
+                hits = search_sessions("playwright", cwd=td)
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0]["name"], "neon-veil-ci")
+                self.assertIn("playwright", hits[0]["snippet"].lower())
+
+                with ScriptedServer([]) as srv:
+                    client = ColliderClient(base_url=srv.base_url)
+                    old_cwd = os.getcwd()
+                    os.chdir(td)
+                    try:
+                        inputs = iter(["/sessions search Chromium", "/exit"])
+                        out = io.StringIO()
+                        with redirect_stdout(out):
+                            rc = run_agent_session(
+                                client,
+                                None,
+                                interactive=True,
+                                input_fn=lambda _p="": next(inputs),
+                            )
+                        self.assertEqual(rc, 0)
+                        self.assertIn("neon-veil-ci", out.getvalue())
+                        self.assertIn("Chromium", out.getvalue())
+                    finally:
+                        os.chdir(old_cwd)
+
+
+if __name__ == "__main__":
+    unittest.main()
