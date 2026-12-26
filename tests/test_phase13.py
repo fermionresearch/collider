@@ -170,6 +170,63 @@ class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
             self.assertNotIn("File `stray.png`", handoff)
             self.assertLessEqual(len(handoff), 16000)
 
+    def test_build_ask_handoff_parses_terminal_tail_and_scopes_diff_to_turn(self):
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=td, check=True)
+            (Path(td) / "target.js").write_text("const a = 1;\n", encoding="utf-8")
+            (Path(td) / "unrelated.json").write_text('{"k": "v"}\n', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=td, check=True)
+
+            # Large pre-existing dirty diff in unrelated.json + small real edit in target.js + 6KB new test file
+            (Path(td) / "unrelated.json").write_text("{\n" + '  "noise": "x",\n' * 400 + '  "end": 1\n}\n', encoding="utf-8")
+            (Path(td) / "target.js").write_text("const a = 2;\n", encoding="utf-8")
+            big_test = "// header\n" + ("assert(true);\n" * 400) + "console.log('FINAL_ASSERTION_LINE');\n"
+            (Path(td) / "new_suite.cjs").write_text(big_test, encoding="utf-8")
+
+            client = ColliderClient(base_url="http://127.0.0.1:9/v1", model="qwen4")
+            session = AgentSession(client, registry=None, cwd=td)
+            session.messages.extend([
+                {"role": "user", "content": "Update target.js and add new_suite.cjs"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "target.js"})}},
+                        {"id": "c2", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "new_suite.cjs"})}},
+                        {"id": "c3", "type": "function", "function": {"name": "terminal", "arguments": json.dumps({"command": "npm test"})}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "name": "edit_file", "content": json.dumps({"ok": True})},
+                {"role": "tool", "tool_call_id": "c2", "name": "write_file", "content": json.dumps({"ok": True})},
+                {
+                    "role": "tool",
+                    "tool_call_id": "c3",
+                    "name": "terminal",
+                    "content": json.dumps({
+                        "command": "npm test",
+                        "exit_code": 0,
+                        "stdout": "lots of lines\n" * 60 + "PASS: all 12 checks succeeded\n",
+                        "stderr": "",
+                    }),
+                },
+                {"role": "assistant", "content": "Done and verified."},
+            ])
+
+            handoff = session.build_ask_handoff()
+            self.assertIsNotNone(handoff)
+            # 1. Terminal exit code and PASS tail are preserved cleanly
+            self.assertIn("exit=0", handoff)
+            self.assertIn("PASS: all 12 checks succeeded", handoff)
+            # 2. Diff is scoped to target.js and NOT crowded out by unrelated.json
+            self.assertIn("+const a = 2;", handoff)
+            self.assertNotIn('"noise": "x"', handoff)
+            self.assertIn("unrelated.json", handoff)
+            # 3. Full 6KB new test file reaches the final line without mid-file truncation
+            self.assertIn("FINAL_ASSERTION_LINE", handoff)
+
     def test_undo_list_previews_checkpoints_without_reverting(self):
         with tempfile.TemporaryDirectory() as td:
             reg = ToolRegistry()

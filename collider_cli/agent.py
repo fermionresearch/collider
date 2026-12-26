@@ -1551,12 +1551,13 @@ class AgentSession:
         self,
         question: Optional[str] = None,
         *,
-        max_chars: int = 16000,
+        max_chars: int = 24000,
     ) -> Optional[str]:
         """Build a bounded, ground-truth handoff packet for `/ask <profile> [question]`.
 
-        Includes recent conversation context, the last turn's tool trace (summaries + outcomes),
-        live `git status --short` and `git diff` from the workspace, and the primary model's final summary.
+        Includes recent conversation context, the last turn's tool trace (with parsed shell exit codes
+        and stdout tails), scoped `git diff` prioritizing files touched in the latest turn,
+        live `git status --short`, newly created untracked code files, and the primary model's summary.
         """
         non_sys = [m for m in self.messages if m.get("role") != "system"]
         last_assistant = next(
@@ -1570,6 +1571,42 @@ class AgentSession:
                 return None
             return f"Review this staged diff concisely:\n\n```diff\n{diff_txt}\n```"
 
+        def _format_tool_outcome(fname: str, raw_out: str) -> str:
+            if not raw_out:
+                return ""
+            if fname in ("terminal", "start_process"):
+                try:
+                    obj = json.loads(raw_out)
+                except Exception:
+                    obj = None
+                if isinstance(obj, dict) and ("exit_code" in obj or "stdout" in obj or "stderr" in obj):
+                    parts_o: List[str] = []
+                    if "exit_code" in obj:
+                        parts_o.append(f"exit={obj.get('exit_code')}")
+                    if obj.get("timed_out"):
+                        parts_o.append("TIMED_OUT")
+                    if obj.get("error"):
+                        parts_o.append(f"error={str(obj['error'])[:200]}")
+                    stdout_s = str(obj.get("stdout") or "").strip()
+                    stderr_s = str(obj.get("stderr") or "").strip()
+                    if stdout_s:
+                        lines = [ln.rstrip() for ln in stdout_s.splitlines() if ln.strip()]
+                        tail_txt = "\n    ".join(lines[-10:])
+                        if len(tail_txt) > 650:
+                            tail_txt = "... " + tail_txt[-640:]
+                        parts_o.append(f"stdout tail:\n    {tail_txt}")
+                    if stderr_s:
+                        err_lines = [ln.rstrip() for ln in stderr_s.splitlines() if ln.strip()]
+                        err_tail = " | ".join(err_lines[-4:])
+                        if len(err_tail) > 240:
+                            err_tail = "... " + err_tail[-230:]
+                        parts_o.append(f"stderr: {err_tail}")
+                    return " ; ".join(parts_o)
+            compact_out = " ".join(raw_out.split())
+            if len(compact_out) > 320:
+                compact_out = compact_out[:150] + " ... " + compact_out[-150:]
+            return compact_out
+
         # 1. Locate the last user turn index to separate prior history from current turn's tool trace
         user_indices = [i for i, m in enumerate(non_sys) if m.get("role") == "user"]
         last_u_idx = user_indices[-1] if user_indices else -1
@@ -1580,9 +1617,8 @@ class AgentSession:
         else:
             sections.append(
                 "Review request:\nVerify the primary assistant's claims against the actual tool trace, "
-                "git status, and git diff below. Flag concrete bugs, unintended side effects (such as "
-                "modified/untracked files), missed edge cases, or discrepancies. Stay concise and grounded "
-                "in the evidence shown."
+                "scoped git diff, new file contents, and git status below. Flag concrete bugs, unintended "
+                "side effects, missed edge cases, or discrepancies. Stay concise and grounded in the evidence shown."
             )
 
         # 2. Compact prior turn digest (up to 3 prior user/assistant exchanges before the last turn)
@@ -1605,6 +1641,7 @@ class AgentSession:
                 sections.append("Prior conversation summary:\n" + "\n".join(prior_lines)[:1800])
 
         # 3. Last user prompt + last turn's tool execution trace
+        written_in_turn: List[str] = []
         if last_u_idx >= 0:
             last_u_txt = self._extract_text(non_sys[last_u_idx].get("content")).strip()
             if last_u_txt:
@@ -1623,35 +1660,30 @@ class AgentSession:
                         fname = str(fn.get("name") or "")
                         summary = _summarize_tool_call(fname, fn.get("arguments"))
                         raw_out = tool_results.get(str(tc.get("id") or ""), "")
-                        compact_out = " ".join(raw_out.split())
-                        if len(compact_out) > 260:
-                            compact_out = compact_out[:120] + " ... " + compact_out[-120:]
-                        trace_lines.append(f"- {summary} -> {compact_out}" if compact_out else f"- {summary}")
-            if trace_lines:
-                sections.append("Tools executed in latest turn:\n" + "\n".join(trace_lines)[:3200])
-
-        # Collect any paths explicitly written in the latest turn so newly created untracked files are prioritized.
-        written_in_turn: List[str] = []
-        if last_u_idx >= 0:
-            for m in non_sys[last_u_idx + 1:]:
-                if m.get("role") == "assistant" and m.get("tool_calls"):
-                    for tc in m.get("tool_calls") or []:
-                        fn = tc.get("function") or {}
-                        if str(fn.get("name") or "") in ("write_file", "edit_file"):
+                        outcome = _format_tool_outcome(fname, raw_out)
+                        trace_lines.append(f"- {summary} -> {outcome}" if outcome else f"- {summary}")
+                        if fname in ("write_file", "edit_file", "delete_file", "move_file"):
                             try:
                                 a_obj = json.loads(fn.get("arguments") or "{}") if isinstance(fn.get("arguments"), str) else (fn.get("arguments") or {})
-                                p_str = str(a_obj.get("path") or "").strip() if isinstance(a_obj, dict) else ""
-                                if p_str and p_str not in written_in_turn:
-                                    written_in_turn.append(p_str)
+                                if isinstance(a_obj, dict):
+                                    for k in ("path", "src", "dst"):
+                                        p_str = str(a_obj.get(k) or "").strip()
+                                        if p_str:
+                                            rel_norm = os.path.normpath(p_str).replace("\\", "/")
+                                            if rel_norm not in written_in_turn:
+                                                written_in_turn.append(rel_norm)
                             except Exception:
                                 pass
+            if trace_lines:
+                sections.append("Tools executed in latest turn:\n" + "\n".join(trace_lines)[:5000])
 
         # 4. Primary assistant's final response
         if last_assistant:
             sections.append(f"Primary assistant ({self.client.model}) final summary:\n{last_assistant[:3200]}")
 
-        # 5. Live git ground truth (status + bounded diff + newly created untracked code files)
+        # 5. Live git ground truth (status + turn-scoped diff + newly created untracked code files)
         untracked_paths: List[str] = []
+        modified_paths: List[str] = []
         if shutil.which("git"):
             try:
                 st_p = subprocess.run(
@@ -1675,21 +1707,56 @@ class AgentSession:
                             rel_u = ln[3:].strip().strip('"')
                             if rel_u and not rel_u.endswith("/"):
                                 untracked_paths.append(rel_u)
+                        elif len(ln) >= 4:
+                            rel_m = ln[3:].strip().strip('"')
+                            if rel_m:
+                                modified_paths.append(rel_m)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-            diff_txt, diff_lbl = gather_git_diff(self.cwd, max_chars=5500)
-            if diff_txt:
-                sections.append(f"Workspace `{diff_lbl}`:\n```diff\n{diff_txt}\n```")
 
-        # Include contents of newly created untracked code files (since `git diff` omits untracked files).
+            # Prioritize diffs for files actually touched by write/edit tools in this turn so
+            # pre-existing dirty files (e.g. unrelated data/evidence) do not crowd out this turn's diff.
+            scoped_diff = ""
+            written_set = set(written_in_turn)
+            if written_in_turn:
+                try:
+                    dp = subprocess.run(
+                        ["git", "diff", "HEAD", "--", *written_in_turn],
+                        cwd=self.cwd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=8.0,
+                    )
+                    if dp.returncode == 0 and (dp.stdout or "").strip():
+                        scoped_diff = (dp.stdout or "").strip()
+                        if len(scoped_diff) > 6500:
+                            scoped_diff = scoped_diff[:6460] + "\n[... truncated ...]"
+                except (OSError, subprocess.TimeoutExpired):
+                    scoped_diff = ""
+            if scoped_diff:
+                sections.append(f"Turn-scoped `git diff HEAD` ({', '.join(written_in_turn)}):\n```diff\n{scoped_diff}\n```")
+                other_mods = [p for p in modified_paths if os.path.normpath(p).replace("\\", "/") not in written_set]
+                if other_mods:
+                    sections.append(
+                        "Other modified tracked files NOT edited via write/edit tools in this turn "
+                        f"(likely pre-existing or generated): {', '.join(other_mods[:12])}"
+                    )
+            else:
+                diff_txt, diff_lbl = gather_git_diff(self.cwd, max_chars=6500)
+                if diff_txt:
+                    sections.append(f"Workspace `{diff_lbl}`:\n```diff\n{diff_txt}\n```")
+
+        # Include full contents (up to budget) of newly created untracked code files (since `git diff` omits untracked files).
         _code_exts = {
             ".py", ".js", ".cjs", ".mjs", ".ts", ".tsx", ".jsx", ".sh", ".bash",
             ".json", ".jsonc", ".yml", ".yaml", ".toml", ".css", ".html", ".go", ".rs", ".c", ".h", ".cpp",
         }
         new_candidates: List[str] = []
         untracked_set = set(untracked_paths)
-        for p_str in written_in_turn:
-            rel_norm = os.path.normpath(p_str).replace("\\", "/")
+        for rel_norm in written_in_turn:
             if rel_norm in untracked_set or (not untracked_set and (Path(self.cwd) / rel_norm).is_file()):
                 if rel_norm not in new_candidates:
                     new_candidates.append(rel_norm)
@@ -1698,7 +1765,7 @@ class AgentSession:
                 new_candidates.append(rel_u)
 
         new_file_blocks: List[str] = []
-        new_budget = 3500
+        new_budget = 8000
         for rel_p in new_candidates[:4]:
             if new_budget <= 200:
                 break
@@ -1714,7 +1781,7 @@ class AgentSession:
             txt_f = raw_b.decode("utf-8", errors="replace")
             if len(txt_f) > new_budget:
                 txt_f = txt_f[: new_budget - 40] + "\n[... truncated ...]"
-            new_file_blocks.append(f"File `{rel_p}` (untracked / new):\n```\n{txt_f}\n```")
+            new_file_blocks.append(f"File `{rel_p}` (untracked / new, {len(raw_b)} bytes):\n```\n{txt_f}\n```")
             new_budget -= len(txt_f)
         if new_file_blocks:
             sections.append("Newly created untracked files:\n" + "\n\n".join(new_file_blocks))
