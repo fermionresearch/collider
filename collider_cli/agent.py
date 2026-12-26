@@ -1620,11 +1620,28 @@ class AgentSession:
             if trace_lines:
                 sections.append("Tools executed in latest turn:\n" + "\n".join(trace_lines)[:3200])
 
+        # Collect any paths explicitly written in the latest turn so newly created untracked files are prioritized.
+        written_in_turn: List[str] = []
+        if last_u_idx >= 0:
+            for m in non_sys[last_u_idx + 1:]:
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    for tc in m.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        if str(fn.get("name") or "") in ("write_file", "edit_file"):
+                            try:
+                                a_obj = json.loads(fn.get("arguments") or "{}") if isinstance(fn.get("arguments"), str) else (fn.get("arguments") or {})
+                                p_str = str(a_obj.get("path") or "").strip() if isinstance(a_obj, dict) else ""
+                                if p_str and p_str not in written_in_turn:
+                                    written_in_turn.append(p_str)
+                            except Exception:
+                                pass
+
         # 4. Primary assistant's final response
         if last_assistant:
             sections.append(f"Primary assistant ({self.client.model}) final summary:\n{last_assistant[:3200]}")
 
-        # 5. Live git ground truth (status + bounded diff)
+        # 5. Live git ground truth (status + bounded diff + newly created untracked code files)
+        untracked_paths: List[str] = []
         if shutil.which("git"):
             try:
                 st_p = subprocess.run(
@@ -1643,11 +1660,54 @@ class AgentSession:
                     if len(st_lines) > 40:
                         st_body += f"\n... ({len(st_lines) - 40} more)"
                     sections.append(f"Workspace `git status --short`:\n```\n{st_body}\n```")
+                    for ln in st_lines:
+                        if ln.startswith("?? "):
+                            rel_u = ln[3:].strip().strip('"')
+                            if rel_u and not rel_u.endswith("/"):
+                                untracked_paths.append(rel_u)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-            diff_txt, diff_lbl = gather_git_diff(self.cwd, max_chars=6500)
+            diff_txt, diff_lbl = gather_git_diff(self.cwd, max_chars=5500)
             if diff_txt:
                 sections.append(f"Workspace `{diff_lbl}`:\n```diff\n{diff_txt}\n```")
+
+        # Include contents of newly created untracked code files (since `git diff` omits untracked files).
+        _code_exts = {
+            ".py", ".js", ".cjs", ".mjs", ".ts", ".tsx", ".jsx", ".sh", ".bash",
+            ".json", ".jsonc", ".yml", ".yaml", ".toml", ".css", ".html", ".go", ".rs", ".c", ".h", ".cpp",
+        }
+        new_candidates: List[str] = []
+        untracked_set = set(untracked_paths)
+        for p_str in written_in_turn:
+            rel_norm = os.path.normpath(p_str).replace("\\", "/")
+            if rel_norm in untracked_set or (not untracked_set and (Path(self.cwd) / rel_norm).is_file()):
+                if rel_norm not in new_candidates:
+                    new_candidates.append(rel_norm)
+        for rel_u in untracked_paths:
+            if rel_u not in new_candidates and Path(rel_u).suffix.lower() in _code_exts:
+                new_candidates.append(rel_u)
+
+        new_file_blocks: List[str] = []
+        new_budget = 3500
+        for rel_p in new_candidates[:4]:
+            if new_budget <= 200:
+                break
+            fp = Path(self.cwd) / rel_p
+            if not fp.is_file():
+                continue
+            try:
+                raw_b = fp.read_bytes()
+            except OSError:
+                continue
+            if not raw_b or _looks_binary(raw_b[:2048]):
+                continue
+            txt_f = raw_b.decode("utf-8", errors="replace")
+            if len(txt_f) > new_budget:
+                txt_f = txt_f[: new_budget - 40] + "\n[... truncated ...]"
+            new_file_blocks.append(f"File `{rel_p}` (untracked / new):\n```\n{txt_f}\n```")
+            new_budget -= len(txt_f)
+        if new_file_blocks:
+            sections.append("Newly created untracked files:\n" + "\n\n".join(new_file_blocks))
 
         combined = "\n\n".join(sections)
         if len(combined) > max_chars:

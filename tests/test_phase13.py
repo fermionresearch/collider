@@ -138,19 +138,22 @@ class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=td, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=td, check=True)
             fp.write_text("x = 2\n", encoding="utf-8")
-            (Path(td) / "stray.png").write_bytes(b"PNG")
+            (Path(td) / "new_rules.js").write_text("export const SAVE_KEY = 'demo';\n", encoding="utf-8")
+            (Path(td) / "stray.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00")
 
             client = ColliderClient(base_url="http://127.0.0.1:9/v1", model="neutrino-2")
             session = AgentSession(client, registry=None, cwd=td)
             session.messages.extend([
-                {"role": "user", "content": "Bump x to 2 and verify"},
+                {"role": "user", "content": "Bump x to 2 and extract new_rules.js"},
                 {
                     "role": "assistant",
                     "content": None,
                     "tool_calls": [
+                        {"id": "t0", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "new_rules.js"})}},
                         {"id": "t1", "type": "function", "function": {"name": "edit_file", "arguments": json.dumps({"path": "app.py"})}},
                     ],
                 },
+                {"role": "tool", "tool_call_id": "t0", "name": "write_file", "content": json.dumps({"ok": True, "path": "new_rules.js"})},
                 {"role": "tool", "tool_call_id": "t1", "name": "edit_file", "content": json.dumps({"ok": True, "path": "app.py"})},
                 {"role": "assistant", "content": "Updated app.py cleanly."},
             ])
@@ -158,11 +161,13 @@ class TestPhase13AskUndoListAndSessionSearch(unittest.TestCase):
             handoff = session.build_ask_handoff("Check for side effects", max_chars=16000)
             self.assertIsNotNone(handoff)
             self.assertIn("Check for side effects", handoff)
-            self.assertIn("Bump x to 2 and verify", handoff)
+            self.assertIn("Bump x to 2", handoff)
             self.assertIn("edit_file(app.py)", handoff)
             self.assertIn("Updated app.py cleanly.", handoff)
             self.assertIn("stray.png", handoff)
             self.assertIn("+x = 2", handoff)
+            self.assertIn("export const SAVE_KEY = 'demo';", handoff)
+            self.assertNotIn("File `stray.png`", handoff)
             self.assertLessEqual(len(handoff), 16000)
 
     def test_undo_list_previews_checkpoints_without_reverting(self):
