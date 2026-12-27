@@ -20,6 +20,7 @@ from collider_cli.agent import (
     AgentSession,
     _resume_completion_items,
     build_system_prompt,
+    format_resume_summary,
     run_agent_session,
 )
 from collider_cli.cli import _apply_config, build_parser, main
@@ -535,6 +536,51 @@ class TestSessions(unittest.TestCase):
             self.assertEqual(len(s._undo_stack), 1)
             self.assertEqual(s._undo_stack[0][0]["path"], "big2.bin")
             self.assertEqual(s._turn_history[0]["changes"], [])
+
+    def test_format_resume_summary_normal_and_compacted(self):
+        with ScriptedServer([]) as srv:
+            s = _session(srv, _registry(), context_window=32768)
+            normal_rec = {
+                "id": "20261226-120000-norm",
+                "model": "qwen4-gsq",
+                "updated_at": "2026-12-26T12:00:00Z",
+                "messages": [
+                    {"role": "user", "content": "audit the save loader"},
+                    {"role": "assistant", "content": "Checked save-rules.js — all assertions pass."},
+                    {"role": "user", "content": "plan slice 1 next"},
+                    {"role": "assistant", "content": "Slice 1 plan:\n- Add chip state\n- Wire tests"},
+                ],
+            }
+            s.load_from_record(normal_rec)
+            txt = format_resume_summary(s, normal_rec, color=False)
+            self.assertIn("ctx ~", txt)
+            self.assertIn("/ 32.8k", txt)
+            self.assertIn("Started with: audit the save loader", txt)
+            self.assertIn("Last prompt:  plan slice 1 next", txt)
+            self.assertIn("Last reply:", txt)
+            self.assertIn("Add chip state", txt)
+
+            compacted_rec = {
+                "id": "20261227-005946-cmp",
+                "model": "qwen4-gsq",
+                "updated_at": "2026-12-27T01:22:16Z",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "[Compacted conversation summary]\n\n## Summary\n- Audited 6 files\n- Next: implement Samurai Chip Slice 1",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Understood. I have the summary of our earlier work and am ready to continue.",
+                    },
+                ],
+            }
+            s.load_from_record(compacted_rec)
+            ctxt = format_resume_summary(s, compacted_rec, color=False)
+            self.assertIn("Compacted summary:", ctxt)
+            self.assertIn("Audited 6 files", ctxt)
+            self.assertIn("implement Samurai Chip Slice 1", ctxt)
+            self.assertNotIn("Understood. I have the summary", ctxt)
 
 
 class TestContextAndCompact(unittest.TestCase):

@@ -40,6 +40,7 @@ from .hooks import HookRunner
 from .markdown import MarkdownStreamer
 from .prompt import InteractivePrompt, SlashCommandSpec, install_readline_completer, supports_live_prompt
 from .sessions import (
+    _content_to_text,
     export_session_markdown,
     history_file,
     list_sessions,
@@ -3350,6 +3351,143 @@ def read_pasted_lines(first: str, stream=None, wait_s: float = 0.03) -> str:
     return "\n".join(lines)
 
 
+def _fmt_tok_short(n: int) -> str:
+    return f"{n / 1000.0:.1f}k" if n >= 1000 else str(n)
+
+
+def _format_local_timestamp(iso_utc: str) -> str:
+    raw = (iso_utc or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return raw.replace("T", " ").rstrip("Z")
+
+
+def _clip_block(text: str, *, max_lines: int = 6, max_chars: int = 500) -> str:
+    raw_lines = [ln.rstrip() for ln in (text or "").strip().splitlines()]
+    # Collapse runs of blank lines to at most one
+    cleaned: List[str] = []
+    for ln in raw_lines:
+        if not ln and (not cleaned or not cleaned[-1]):
+            continue
+        cleaned.append(ln)
+    if not cleaned:
+        return ""
+    out_lines: List[str] = []
+    used = 0
+    truncated = False
+    for ln in cleaned:
+        if len(out_lines) >= max_lines:
+            truncated = True
+            break
+        remaining = max_chars - used
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(ln) > remaining:
+            out_lines.append(ln[: max(1, remaining - 1)].rstrip() + "…")
+            used = max_chars
+            truncated = True
+            break
+        out_lines.append(ln)
+        used += len(ln) + 1
+    if truncated and out_lines and not out_lines[-1].endswith("…"):
+        out_lines.append("…")
+    return "\n".join(out_lines)
+
+
+def format_resume_summary(
+    session: AgentSession,
+    record: Dict[str, Any],
+    *,
+    color: bool = False,
+) -> str:
+    """Build a compact context + conversation recap printed when resuming a session."""
+    st = session.context_stats()
+    est = int(st.get("estimated_tokens") or 0)
+    ctx_win = st.get("context_window")
+    pct = st.get("percent_used")
+    if ctx_win:
+        pct_i = int(round(float(pct or 0.0)))
+        ctx_str = f"~{_fmt_tok_short(est)} / {_fmt_tok_short(int(ctx_win))} ({pct_i}%)"
+        ctx_warn = pct_i >= 80
+    else:
+        ctx_str = f"~{_fmt_tok_short(est)} tok"
+        ctx_warn = False
+
+    meta_parts = [f"ctx {ctx_str}", f"{st['messages_count']} msgs"]
+    if st.get("tool_messages"):
+        meta_parts.append(f"{st['tool_messages']} tool results")
+    saved_ts = _format_local_timestamp(str(record.get("updated_at") or record.get("created_at") or ""))
+    if saved_ts:
+        meta_parts.append(f"saved {saved_ts}")
+    rec_model = str(record.get("model") or "").strip()
+    if rec_model and rec_model != session.client.model:
+        meta_parts.append(f"was {rec_model}")
+
+    lines: List[str] = []
+    meta_line = "  " + " · ".join(meta_parts)
+    if ctx_warn:
+        meta_line += "  (tip: /compact)"
+        lines.append(_c(YELLOW, meta_line, color))
+    else:
+        lines.append(_c(DIM, meta_line, color))
+
+    user_texts = [
+        _content_to_text(m.get("content")).strip()
+        for m in session.messages
+        if m.get("role") == "user" and _content_to_text(m.get("content")).strip()
+    ]
+    asst_texts = [
+        _content_to_text(m.get("content")).strip()
+        for m in session.messages
+        if m.get("role") == "assistant" and _content_to_text(m.get("content")).strip()
+    ]
+    if not user_texts and not asst_texts:
+        return "\n".join(lines)
+
+    last_user = user_texts[-1] if user_texts else ""
+    last_asst = asst_texts[-1] if asst_texts else ""
+
+    # If the session ends right at a /compact summary, render the summary body itself instead of the boilerplate ack.
+    compacted_hdr = "[Compacted conversation summary]"
+    if last_user.startswith(compacted_hdr):
+        body = last_user[len(compacted_hdr) :].strip()
+        clipped = _clip_block(body, max_lines=16, max_chars=1200)
+        if clipped:
+            lines.append(_c(CYAN, "  Compacted summary:", color))
+            for ln in clipped.splitlines():
+                lines.append(_c(DIM, f"    {ln}", color))
+        return "\n".join(lines)
+
+    if len(user_texts) > 1:
+        first_one = " ".join(user_texts[0].split())
+        if first_one.startswith(compacted_hdr):
+            lines.append(_c(DIM, "  (includes earlier compacted summary)", color))
+        else:
+            if len(first_one) > 110:
+                first_one = first_one[:107] + "…"
+            lines.append(_c(DIM, f"  Started with: {first_one}", color))
+
+    if last_user:
+        one_u = " ".join(last_user.split())
+        if len(one_u) > 160:
+            one_u = one_u[:157] + "…"
+        lines.append(_c(DIM, f"  Last prompt:  {one_u}", color))
+
+    if last_asst:
+        clipped_a = _clip_block(last_asst, max_lines=6, max_chars=480)
+        if clipped_a:
+            lines.append(_c(CYAN, "  Last reply:", color))
+            for ln in clipped_a.splitlines():
+                lines.append(_c(DIM, f"    {ln}", color))
+
+    return "\n".join(lines)
+
+
 def _resume_completion_items(
     cwd: str,
     prefix: str = "",
@@ -3685,6 +3823,9 @@ def run_agent_session(
             rec_cwd = str(resumed_session.get("cwd") or "").strip()
             if rec_cwd and not os.path.isdir(rec_cwd):
                 print(_c(YELLOW, f"  Note: saved workspace not found ({rec_cwd}); staying in {session.cwd}", color))
+            recap = format_resume_summary(session, resumed_session, color=color)
+            if recap:
+                print(recap)
         print(_c(DIM, f"  Workspace: {session.cwd}  ·  type / for commands · @file to attach", color))
         print()
 
@@ -4624,6 +4765,9 @@ def run_agent_session(
                             print(_c(DIM, f"  Workspace switched: {switched_cwd}", color))
                         elif missing_cwd:
                             print(_c(YELLOW, f"  Note: saved workspace not found ({missing_cwd}); staying in {session.cwd}", color))
+                        recap = format_resume_summary(session, rec, color=color)
+                        if recap:
+                            print(recap)
                     except RuntimeError as exc:
                         print(_c(RED, f"✗ {exc}", color))
                     continue
