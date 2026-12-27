@@ -596,14 +596,20 @@ def _cmd_run(args) -> int:
             if resumed is None:
                 raise RuntimeError(f"No saved session found for {os.getcwd()}.")
 
+        workspace_cwd = os.getcwd()
+        if resumed and resumed.get("cwd"):
+            rec_cwd = str(resumed["cwd"]).strip()
+            if rec_cwd and os.path.isdir(rec_cwd):
+                workspace_cwd = os.path.realpath(rec_cwd)
+
         proj_text = None
         proj_sources: List[str] = []
         if args.system is None and not getattr(args, "no_project_instructions", False):
-            proj_text, proj_sources = load_project_instructions(os.getcwd())
+            proj_text, proj_sources = load_project_instructions(workspace_cwd)
 
-        profiles = {} if getattr(args, "no_config", False) else load_profiles(os.getcwd())
-        custom_cmds = load_custom_commands(os.getcwd())
-        hooks = None if (getattr(args, "no_hooks", False) or getattr(args, "no_config", False)) else load_hooks(os.getcwd())
+        profiles = {} if getattr(args, "no_config", False) else load_profiles(workspace_cwd)
+        custom_cmds = load_custom_commands(workspace_cwd)
+        hooks = None if (getattr(args, "no_hooks", False) or getattr(args, "no_config", False)) else load_hooks(workspace_cwd)
 
         reg, bridges = _build_registry(
             no_tools=bool(args.no_tools),
@@ -673,6 +679,7 @@ def _cmd_run(args) -> int:
         return run_agent_session(
             client,
             reg,
+            cwd=workspace_cwd,
             server_status=managed.status,
             one_shot_prompt=prompt_text,
             effort=args.effort,

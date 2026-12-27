@@ -6,12 +6,16 @@ import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 SESSION_SCHEMA_VERSION = 1
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+DEFAULT_MAX_UNNAMED_SESSIONS = 100
+DEFAULT_MAX_UNNAMED_BYTES = 50 * 1024 * 1024  # 50 MiB across unnamed autosaved sessions
+_STALE_TMP_AGE_S = 3600.0
 
 
 def fermion_home() -> Path:
@@ -114,7 +118,107 @@ def save_session(
         except OSError:
             pass
         raise
+    try:
+        prune_sessions(keep_ids=(sid,))
+    except OSError:
+        pass
     return record
+
+
+def prune_sessions(
+    *,
+    max_unnamed: int = DEFAULT_MAX_UNNAMED_SESSIONS,
+    max_bytes: int = DEFAULT_MAX_UNNAMED_BYTES,
+    keep_ids: Optional[Sequence[str]] = None,
+    stale_tmp_age_s: float = _STALE_TMP_AGE_S,
+) -> Dict[str, int]:
+    """Enforce bounded disk usage on `$FERMION_HOME/sessions/`.
+
+    - Always preserves explicitly named sessions (`/save <name>`) and any ID in `keep_ids`.
+    - Keeps up to `max_unnamed` newest unnamed sessions AND caps their combined size at `max_bytes`.
+    - Removes orphaned `.*.tmp` files older than `stale_tmp_age_s`.
+    """
+    sdir = sessions_dir()
+    if not sdir.is_dir():
+        return {"removed": 0, "freed_bytes": 0, "removed_tmp": 0, "kept_named": 0, "kept_unnamed": 0}
+
+    removed_tmp = 0
+    now_ts = time.time()
+    for tp in sdir.glob(".*.tmp"):
+        try:
+            if (now_ts - tp.stat().st_mtime) >= float(stale_tmp_age_s):
+                tp.unlink()
+                removed_tmp += 1
+        except OSError:
+            pass
+
+    max_u = max(0, int(max_unnamed))
+    max_b = max(0, int(max_bytes))
+    json_files: List[tuple[Path, int]] = []
+    total_bytes = 0
+    for p in sdir.glob("*.json"):
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            continue
+        json_files.append((p, sz))
+        total_bytes += sz
+
+    # Fast path: when well within both limits (and caller isn't pruning down to 0), skip JSON reads.
+    if max_u > 0 and len(json_files) <= max_u and total_bytes <= max_b:
+        return {
+            "removed": 0,
+            "freed_bytes": 0,
+            "removed_tmp": removed_tmp,
+            "kept_named": 0,
+            "kept_unnamed": len(json_files),
+        }
+
+    protected = {str(k) for k in (keep_ids or ()) if k}
+    named_count = 0
+    unnamed: List[tuple[str, str, Path, int]] = []
+    for p, sz in json_files:
+        data = _read_session_file(p)
+        if data is None:
+            continue
+        sid = str(data.get("id") or p.stem)
+        if data.get("name"):
+            named_count += 1
+            continue
+        updated = str(data.get("updated_at") or "")
+        unnamed.append((updated, sid, p, sz))
+
+    unnamed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_unnamed = 0
+    kept_bytes = 0
+    removed = 0
+    freed_bytes = 0
+    for _updated, sid, p, sz in unnamed:
+        if sid in protected:
+            kept_unnamed += 1
+            kept_bytes += sz
+            continue
+        over_count = kept_unnamed >= max_u
+        over_bytes = max_b > 0 and (kept_bytes + sz) > max_b
+        if over_count or over_bytes:
+            try:
+                p.unlink()
+                removed += 1
+                freed_bytes += sz
+            except OSError:
+                kept_unnamed += 1
+                kept_bytes += sz
+        else:
+            kept_unnamed += 1
+            kept_bytes += sz
+
+    return {
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "removed_tmp": removed_tmp,
+        "kept_named": named_count,
+        "kept_unnamed": kept_unnamed,
+    }
 
 
 def _read_session_file(path: Path) -> Optional[Dict[str, Any]]:

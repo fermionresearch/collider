@@ -1163,6 +1163,18 @@ def find_fermion_command() -> Optional[List[str]]:
     return None
 
 
+MAX_SERVER_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB per log file (1 backup => <= 4 MiB total)
+
+
+def _rotate_server_log(log_path: str, max_bytes: int = MAX_SERVER_LOG_BYTES) -> None:
+    """Rotate `collider-serve.log` to `.1` once it exceeds `max_bytes` so logs stay bounded."""
+    try:
+        if os.path.isfile(log_path) and os.path.getsize(log_path) >= max(1, int(max_bytes)):
+            os.replace(log_path, log_path + ".1")
+    except OSError:
+        pass
+
+
 def _server_log_path() -> str:
     home = os.environ.get("FERMION_HOME", "").strip()
     base = os.path.expanduser(home) if home else os.path.join(os.path.expanduser("~"), ".fermion")
@@ -1278,6 +1290,7 @@ def ensure_local_server(
             flush=True,
         )
 
+    _rotate_server_log(log_path)
     log_f = open(log_path, "ab")
     popen_kw: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,

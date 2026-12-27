@@ -61,7 +61,7 @@ SLASH_COMMANDS: Tuple[SlashCommandSpec, ...] = (
     SlashCommandSpec("/compact", "[focus]", "Summarize older turns to free context space", takes_arg=False),
     SlashCommandSpec("/save", "[name]", "Save the current session (optionally named)", takes_arg=False),
     SlashCommandSpec("/resume", "<id|name>", "Load a previously saved session", takes_arg=True),
-    SlashCommandSpec("/sessions", "[all|search q]", "List or search saved sessions", takes_arg=False),
+    SlashCommandSpec("/sessions", "[all|search q|prune [N]]", "List, search, or prune saved sessions", takes_arg=False),
     SlashCommandSpec("/export", "[path.md]", "Export this session transcript to Markdown", takes_arg=False),
     SlashCommandSpec("/status", "", "Query server health and KV cache telemetry"),
     SlashCommandSpec("/gpu", "", "Show GPU VRAM, system RAM, and loaded local models"),

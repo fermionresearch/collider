@@ -29,11 +29,25 @@ from .client import (
     start_strata_profile,
     stop_local_server,
 )
-from .config import CustomCommand, save_user_config_updates, user_config_path
+from .config import (
+    CustomCommand,
+    load_custom_commands,
+    load_project_instructions,
+    save_user_config_updates,
+    user_config_path,
+)
 from .hooks import HookRunner
 from .markdown import MarkdownStreamer
 from .prompt import InteractivePrompt, SlashCommandSpec, install_readline_completer, supports_live_prompt
-from .sessions import export_session_markdown, history_file, list_sessions, load_session, save_session, search_sessions
+from .sessions import (
+    export_session_markdown,
+    history_file,
+    list_sessions,
+    load_session,
+    prune_sessions,
+    save_session,
+    search_sessions,
+)
 from .theme import THEME_CHOICES, Theme, get_theme, gradient_rule, gradient_text, shimmer_text
 from .tools import ToolRegistry, _looks_binary, get_background_manager, preview_edit_file, run_shell_command
 
@@ -50,6 +64,8 @@ _EFFORT_ALIASES = {"off": "none", "n": "none", "l": "low", "m": "medium", "h": "
 
 APPROVAL_CHOICES = ("workspace", "edits", "ask")
 MAX_UNDO_SNAPSHOT_BYTES = 16 * 1024 * 1024
+MAX_UNDO_TURNS = 30
+MAX_UNDO_TOTAL_BYTES = 32 * 1024 * 1024
 
 # Thinking is shown dimmed under a "thinking…" header, each line behind this bar.
 THINK_BAR = "┊"
@@ -1266,6 +1282,9 @@ class AgentSession:
         self.registry = registry
         self.cwd = cwd or os.getcwd()
         self.tools_enabled = bool(registry is not None and registry.names())
+        self._custom_system_prompt = system_prompt
+        self._project_instructions = project_instructions
+        self._last_resume_cwd_change: Tuple[Optional[str], Optional[str]] = (None, None)
         self.system_prompt = build_system_prompt(
             self.cwd,
             system_prompt,
@@ -2066,6 +2085,27 @@ class AgentSession:
 
     def load_from_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         """Replace current conversation messages with a previously saved session record."""
+        switched_cwd: Optional[str] = None
+        missing_cwd: Optional[str] = None
+        rec_cwd = str(record.get("cwd") or "").strip()
+        if rec_cwd:
+            if os.path.isdir(rec_cwd):
+                target = os.path.realpath(rec_cwd)
+                if target != os.path.realpath(self.cwd):
+                    self.cwd = target
+                    if self._custom_system_prompt is None:
+                        proj_text, _ = load_project_instructions(self.cwd)
+                        self._project_instructions = proj_text or None
+                    self.system_prompt = build_system_prompt(
+                        self.cwd,
+                        self._custom_system_prompt,
+                        tools_enabled=self.tools_enabled,
+                        project_instructions=self._project_instructions,
+                    )
+                    switched_cwd = target
+            else:
+                missing_cwd = rec_cwd
+        self._last_resume_cwd_change = (switched_cwd, missing_cwd)
         msgs = [{"role": "system", "content": self.system_prompt}]
         for m in record.get("messages") or []:
             if isinstance(m, dict) and m.get("role") != "system":
@@ -2633,13 +2673,36 @@ class AgentSession:
             )
         finally:
             if turn_changes:
-                self._undo_stack.append(turn_changes)
+                self._push_undo(turn_changes)
             if len(self.messages) > start_idx:
                 self._turn_history.append({
                     "msg_start": start_idx,
                     "changes": turn_changes,
                     "prompt": raw_prompt,
                 })
+
+    @staticmethod
+    def _undo_entry_bytes(changes: Sequence[Dict[str, Any]]) -> int:
+        total = 0
+        for ch in changes:
+            for k in ("before_bytes", "dst_bytes"):
+                b = ch.get(k)
+                if isinstance(b, (bytes, bytearray)):
+                    total += len(b)
+        return total
+
+    def _push_undo(self, turn_changes: List[Dict[str, Any]]) -> None:
+        """Append an undo checkpoint while keeping in-memory snapshots bounded."""
+        self._undo_stack.append(turn_changes)
+        total_bytes = sum(self._undo_entry_bytes(c) for c in self._undo_stack)
+        while len(self._undo_stack) > 1 and (
+            len(self._undo_stack) > MAX_UNDO_TURNS or total_bytes > MAX_UNDO_TOTAL_BYTES
+        ):
+            evicted = self._undo_stack.pop(0)
+            total_bytes -= self._undo_entry_bytes(evicted)
+            for entry in self._turn_history:
+                if entry.get("changes") is evicted:
+                    entry["changes"] = []
 
     def _run_turn_loop(
         self,
@@ -3287,10 +3350,52 @@ def read_pasted_lines(first: str, stream=None, wait_s: float = 0.03) -> str:
     return "\n".join(lines)
 
 
+def _resume_completion_items(
+    cwd: str,
+    prefix: str = "",
+    *,
+    limit: int = 20,
+) -> List[Tuple[str, str]]:
+    """Build `/resume` completion items: current workspace first, then other workspaces tagged by folder."""
+    cur_real = os.path.realpath(cwd) if cwd else ""
+    local_rows = list_sessions(cwd=cwd, limit=12) if cwd else []
+    all_rows = list_sessions(cwd=None, limit=max(limit, 20))
+    seen_ids = set()
+    merged: List[Dict[str, Any]] = []
+    for r in local_rows + all_rows:
+        rid = str(r.get("id") or "")
+        if rid and rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        merged.append(r)
+
+    p_low = (prefix or "").strip().lower()
+    out_items: List[Tuple[str, str]] = []
+    for r in merged:
+        ref = str(r.get("name") or r["id"])
+        r_cwd = str(r.get("cwd") or "")
+        same_ws = bool(cur_real and r_cwd and os.path.realpath(r_cwd) == cur_real)
+        ws_tag = "" if same_ws else (Path(r_cwd).name or r_cwd)
+        if p_low:
+            if (
+                p_low not in ref.lower()
+                and p_low not in str(r["id"]).lower()
+                and p_low not in ws_tag.lower()
+            ):
+                continue
+        prefix_tag = f"[{ws_tag}] " if ws_tag else ""
+        desc = f"{prefix_tag}{r['turns']} turns · {r['preview']}"
+        out_items.append((ref, desc))
+        if len(out_items) >= limit:
+            break
+    return out_items
+
+
 def run_agent_session(
     client: ColliderClient,
     registry: Optional[ToolRegistry],
     *,
+    cwd: Optional[str] = None,
     server_status: Optional[dict] = None,
     one_shot_prompt: Optional[str] = None,
     effort: str = "medium",
@@ -3329,6 +3434,7 @@ def run_agent_session(
     session = AgentSession(
         client,
         registry,
+        cwd=cwd,
         effort=effort,
         temperature=temperature,
         max_tokens=max_tokens,
@@ -3408,18 +3514,7 @@ def run_agent_session(
         ]
 
     def _resume_provider(prefix: str) -> List[Tuple[str, str]]:
-        rows = list_sessions(cwd=session.cwd, limit=15)
-        if not rows:
-            rows = list_sessions(cwd=None, limit=15)
-        p_low = prefix.lower()
-        out_items: List[Tuple[str, str]] = []
-        for r in rows:
-            ref = str(r.get("name") or r["id"])
-            if p_low and p_low not in ref.lower() and p_low not in str(r["id"]).lower():
-                continue
-            desc = f"{r['turns']} turns · {r['preview']}"
-            out_items.append((ref, desc))
-        return out_items
+        return _resume_completion_items(session.cwd, prefix, limit=20)
 
     def _profile_provider(prefix: str) -> List[Tuple[str, str]]:
         p_low = prefix.lower()
@@ -3587,6 +3682,9 @@ def run_agent_session(
             label = resumed_session.get("name") or resumed_session.get("id") or "saved"
             turns = sum(1 for m in session.messages if m.get("role") == "user")
             print(_c(GREEN, f"  Resumed session: {label} ({turns} turns)", color))
+            rec_cwd = str(resumed_session.get("cwd") or "").strip()
+            if rec_cwd and not os.path.isdir(rec_cwd):
+                print(_c(YELLOW, f"  Note: saved workspace not found ({rec_cwd}); staying in {session.cwd}", color))
         print(_c(DIM, f"  Workspace: {session.cwd}  ·  type / for commands · @file to attach", color))
         print()
 
@@ -4506,14 +4604,26 @@ def run_agent_session(
                 if cmd == "/resume":
                     ref = text[len("/resume"):].strip()
                     if not ref:
-                        print("Usage: /resume <id|name>  (run /sessions to list saved sessions)")
+                        print("Usage: /resume <id|name>  (run /sessions all to list all workspaces)")
+                        recent = _resume_completion_items(session.cwd, "", limit=8)
+                        if recent:
+                            print("Recent sessions:")
+                            for r_ref, r_desc in recent:
+                                print(f"  - {r_ref}  ({r_desc})")
                         continue
                     try:
                         rec = load_session(ref, cwd=session.cwd)
                         session.load_from_record(rec)
+                        switched_cwd, missing_cwd = session._last_resume_cwd_change
                         label = rec.get("name") or rec.get("id")
                         turns = sum(1 for m in session.messages if m.get("role") == "user")
                         print(_c(GREEN, f"✓ Resumed session: {label} ({turns} turns)", color))
+                        if switched_cwd:
+                            custom_cmds.clear()
+                            custom_cmds.update(load_custom_commands(session.cwd))
+                            print(_c(DIM, f"  Workspace switched: {switched_cwd}", color))
+                        elif missing_cwd:
+                            print(_c(YELLOW, f"  Note: saved workspace not found ({missing_cwd}); staying in {session.cwd}", color))
                     except RuntimeError as exc:
                         print(_c(RED, f"✗ {exc}", color))
                     continue
@@ -4537,6 +4647,31 @@ def run_agent_session(
                                 ts = (r.get("updated_at") or "").replace("T", " ").rstrip("Z")
                                 print(f"  - {r['id']}{tag}  ({r['turns']} turns, {ts})  {r['snippet']}")
                             print()
+                        continue
+                    if len(parts) >= 2 and parts[1].lower() == "prune":
+                        keep_n = 30
+                        if len(parts) >= 3:
+                            try:
+                                keep_n = max(0, int(parts[2]))
+                            except ValueError:
+                                print(_c(RED, f"Usage: /sessions prune [keep_count] (got {parts[2]!r})", color))
+                                continue
+                        keep_ids = (session.session_id,) if session.session_id else ()
+                        res = prune_sessions(max_unnamed=keep_n, keep_ids=keep_ids)
+                        freed_kb = res["freed_bytes"] / 1024.0
+                        freed_lbl = f"{freed_kb / 1024.0:.1f} MB" if freed_kb >= 1024.0 else f"{freed_kb:.1f} KB"
+                        if res["removed"] or res["removed_tmp"]:
+                            tmp_note = f" + {res['removed_tmp']} stale tmp" if res["removed_tmp"] else ""
+                            print(
+                                _c(
+                                    GREEN,
+                                    f"✓ Pruned {res['removed']} unnamed session(s){tmp_note} (freed {freed_lbl}); "
+                                    f"kept {res['kept_named']} named, {res['kept_unnamed']} unnamed.",
+                                    color,
+                                )
+                            )
+                        else:
+                            print(_c(DIM, f"  Nothing to prune (keeping up to {keep_n} unnamed sessions; named sessions are always kept).", color))
                         continue
                     show_all = len(parts) >= 2 and parts[1].lower() == "all"
                     rows = list_sessions(cwd=None if show_all else session.cwd, limit=20)

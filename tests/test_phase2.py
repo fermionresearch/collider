@@ -14,11 +14,26 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from collider_cli.agent import AgentSession, build_system_prompt, run_agent_session
+from collider_cli.agent import (
+    MAX_UNDO_TOTAL_BYTES,
+    MAX_UNDO_TURNS,
+    AgentSession,
+    _resume_completion_items,
+    build_system_prompt,
+    run_agent_session,
+)
 from collider_cli.cli import _apply_config, build_parser, main
-from collider_cli.client import ColliderClient
+from collider_cli.client import ColliderClient, _rotate_server_log
 from collider_cli.config import load_config, load_project_instructions
-from collider_cli.sessions import history_file, latest_session, list_sessions, load_session, save_session
+from collider_cli.sessions import (
+    history_file,
+    latest_session,
+    list_sessions,
+    load_session,
+    prune_sessions,
+    save_session,
+    sessions_dir,
+)
 
 from test_agent_cli import ScriptedServer, _registry, _session
 
@@ -281,6 +296,245 @@ class TestSessions(unittest.TestCase):
             os.chdir(old_cwd)
         self.assertEqual(rc_empty, 1)
         self.assertIn("No saved session found", err.getvalue())
+
+    def test_resume_completion_shows_local_then_other_workspaces(self):
+        ws_a = self.tmp / "alpha_repo"
+        ws_b = self.tmp / "neon_veil"
+        ws_a.mkdir()
+        ws_b.mkdir()
+        save_session(
+            [{"role": "user", "content": "local chat"}],
+            cwd=str(ws_a),
+            model="neutrino-2",
+            name="local-one",
+        )
+        save_session(
+            [{"role": "user", "content": "other chat"}],
+            cwd=str(ws_b),
+            model="neutrino-2",
+            name="other-one",
+        )
+        items = _resume_completion_items(str(ws_a), "")
+        refs = [ref for ref, _desc in items]
+        self.assertEqual(refs, ["local-one", "other-one"])
+        self.assertNotIn("[alpha_repo]", items[0][1])
+        self.assertIn("[neon_veil]", items[1][1])
+
+        # Typing the other folder's name filters to its sessions
+        filtered = _resume_completion_items(str(ws_a), "neon")
+        self.assertEqual([ref for ref, _ in filtered], ["other-one"])
+
+    def test_cross_workspace_resume_switches_cwd_in_repl_and_cli(self):
+        ws_start = self.tmp / "home_dir"
+        ws_target = self.tmp / "target_proj"
+        ws_start.mkdir()
+        ws_target.mkdir()
+        (ws_target / "COLLIDER.md").write_text("Target workspace rule: always verify.", encoding="utf-8")
+        save_session(
+            [
+                {"role": "system", "content": "old sys"},
+                {"role": "user", "content": "target task"},
+                {"role": "assistant", "content": "target reply"},
+            ],
+            cwd=str(ws_target),
+            model="neutrino-2",
+            name="target-sess",
+        )
+
+        # 1. Interactive /resume from ws_start switches into ws_target
+        inputs = iter(["/resume target-sess", "continue here", "/exit"])
+        with ScriptedServer([{"content": "done in target"}]) as srv:
+            old_cwd = os.getcwd()
+            os.chdir(ws_start)
+            try:
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = run_agent_session(
+                        ColliderClient(base_url=srv.base_url),
+                        _registry(),
+                        interactive=True,
+                        input_fn=lambda _p="": next(inputs),
+                    )
+                bodies = srv.chat_bodies()
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Resumed session: target-sess", out)
+        self.assertIn(f"Workspace switched: {os.path.realpath(ws_target)}", out)
+        sys_msg = bodies[0]["messages"][0]["content"]
+        self.assertIn(f"Current working directory: {os.path.realpath(ws_target)}", sys_msg)
+        self.assertIn("Target workspace rule: always verify.", sys_msg)
+
+        # 2. CLI --resume from ws_start also switches into ws_target
+        with ScriptedServer([{"content": "cli resumed"}]) as srv:
+            old_cwd = os.getcwd()
+            os.chdir(ws_start)
+            try:
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc2 = main(["cli", "--base-url", srv.base_url, "--no-autostart", "--no-config", "--resume", "target-sess", "next"])
+                bodies2 = srv.chat_bodies()
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(rc2, 0)
+        sys_msg2 = bodies2[0]["messages"][0]["content"]
+        self.assertIn(f"Current working directory: {os.path.realpath(ws_target)}", sys_msg2)
+        self.assertIn("Target workspace rule: always verify.", sys_msg2)
+
+    def test_resume_missing_workspace_stays_in_current_cwd(self):
+        ws_start = self.tmp / "stay_here"
+        ws_gone = self.tmp / "deleted_proj"
+        ws_start.mkdir()
+        ws_gone.mkdir()
+        save_session(
+            [
+                {"role": "user", "content": "old work"},
+                {"role": "assistant", "content": "old answer"},
+            ],
+            cwd=str(ws_gone),
+            model="neutrino-2",
+            name="gone-sess",
+        )
+        ws_gone.rmdir()
+
+        inputs = iter(["/resume gone-sess", "ping", "/exit"])
+        with ScriptedServer([{"content": "still ok"}]) as srv:
+            old_cwd = os.getcwd()
+            os.chdir(ws_start)
+            try:
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = run_agent_session(
+                        ColliderClient(base_url=srv.base_url),
+                        _registry(),
+                        interactive=True,
+                        input_fn=lambda _p="": next(inputs),
+                    )
+                bodies = srv.chat_bodies()
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("saved workspace not found", out)
+        sys_msg = bodies[0]["messages"][0]["content"]
+        self.assertIn(f"Current working directory: {os.path.realpath(ws_start)}", sys_msg)
+
+    def test_prune_sessions_bounds_count_bytes_and_stale_tmp(self):
+        ws = self.tmp / "prune_ws"
+        ws.mkdir()
+        # Named session must ALWAYS survive pruning
+        named = save_session(
+            [{"role": "user", "content": "keep me forever"}],
+            cwd=str(ws),
+            model="neutrino-2",
+            name="important-plan",
+            session_id="20260101-000001-named",
+        )
+        # Create 4 unnamed sessions with distinct timestamps/sizes
+        u_ids = []
+        for idx in range(4):
+            rec = save_session(
+                [{"role": "user", "content": f"unnamed {idx} " + ("x" * 2000)}],
+                cwd=str(ws),
+                model="neutrino-2",
+                session_id=f"20260101-00001{idx}-u{idx}",
+            )
+            # Rewrite updated_at so ordering is deterministic
+            p = sessions_dir() / f"{rec['id']}.json"
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data["updated_at"] = f"2026-01-01T00:0{idx}:00Z"
+            p.write_text(json.dumps(data), encoding="utf-8")
+            u_ids.append(rec["id"])
+
+        # Drop one stale .tmp file (2 hours old) and one fresh .tmp file
+        stale_tmp = sessions_dir() / ".old-orphan.tmp"
+        fresh_tmp = sessions_dir() / ".active-write.tmp"
+        stale_tmp.write_text("partial", encoding="utf-8")
+        fresh_tmp.write_text("partial", encoding="utf-8")
+        old_t = os.path.getmtime(stale_tmp) - 7200
+        os.utime(stale_tmp, (old_t, old_t))
+
+        # Prune down to 2 unnamed, protecting the oldest one explicitly via keep_ids
+        res = prune_sessions(max_unnamed=2, max_bytes=10 * 1024 * 1024, keep_ids=(u_ids[0],))
+        self.assertEqual(res["removed_tmp"], 1)
+        self.assertFalse(stale_tmp.exists())
+        self.assertTrue(fresh_tmp.exists())
+        self.assertEqual(res["kept_named"], 1)
+        remaining = {r["id"] for r in list_sessions(cwd=None, limit=20)}
+        self.assertIn(named["id"], remaining)
+        self.assertIn(u_ids[0], remaining)  # protected via keep_ids
+        self.assertIn(u_ids[3], remaining)  # newest unnamed kept
+        self.assertIn(u_ids[2], remaining)  # second newest unnamed kept
+        self.assertNotIn(u_ids[1], remaining)
+
+        # Byte cap prunes further while still preserving named session
+        res2 = prune_sessions(max_unnamed=10, max_bytes=100)
+        self.assertGreaterEqual(res2["removed"], 1)
+        remaining2 = {r["id"] for r in list_sessions(cwd=None, limit=20)}
+        self.assertIn(named["id"], remaining2)
+
+    def test_repl_sessions_prune_command(self):
+        ws = self.tmp / "repl_prune"
+        ws.mkdir()
+        for idx in range(3):
+            save_session(
+                [{"role": "user", "content": f"chat {idx}"}],
+                cwd=str(ws),
+                model="neutrino-2",
+                session_id=f"20260101-00010{idx}-r{idx}",
+            )
+        inputs = iter(["/sessions prune 1", "/exit"])
+        with ScriptedServer([]) as srv:
+            old_cwd = os.getcwd()
+            os.chdir(ws)
+            try:
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = run_agent_session(
+                        ColliderClient(base_url=srv.base_url),
+                        _registry(),
+                        interactive=True,
+                        input_fn=lambda _p="": next(inputs),
+                    )
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        self.assertIn("Pruned 2 unnamed session(s)", buf.getvalue())
+        self.assertEqual(len(list_sessions(cwd=None, limit=20)), 1)
+
+    def test_rotate_server_log_and_bounded_undo_stack(self):
+        log_p = self.tmp / "collider-serve.log"
+        log_p.write_bytes(b"a" * 512)
+        _rotate_server_log(str(log_p), max_bytes=256)
+        self.assertFalse(log_p.exists())
+        self.assertTrue((self.tmp / "collider-serve.log.1").is_file())
+        self.assertEqual((self.tmp / "collider-serve.log.1").stat().st_size, 512)
+
+        # Undo stack caps turn count and clears evicted turn_history blobs
+        with ScriptedServer([]) as srv:
+            s = _session(srv, _registry())
+            for i in range(MAX_UNDO_TURNS + 5):
+                ch = [{"path": f"f{i}.txt", "before_bytes": b"x" * 16}]
+                s._turn_history.append({"msg_start": i, "changes": ch, "prompt": f"p{i}"})
+                s._push_undo(ch)
+            self.assertEqual(len(s._undo_stack), MAX_UNDO_TURNS)
+            self.assertEqual(s._turn_history[0]["changes"], [])
+            self.assertTrue(len(s._turn_history[-1]["changes"]) == 1)
+
+            # Byte cap evicts older heavy checkpoints while keeping newest
+            s._undo_stack.clear()
+            s._turn_history.clear()
+            chunk = b"y" * (MAX_UNDO_TOTAL_BYTES // 2 + 1024)
+            c1 = [{"path": "big1.bin", "before_bytes": chunk}]
+            c2 = [{"path": "big2.bin", "before_bytes": chunk}]
+            s._turn_history.append({"msg_start": 1, "changes": c1, "prompt": "big1"})
+            s._push_undo(c1)
+            s._turn_history.append({"msg_start": 2, "changes": c2, "prompt": "big2"})
+            s._push_undo(c2)
+            self.assertEqual(len(s._undo_stack), 1)
+            self.assertEqual(s._undo_stack[0][0]["path"], "big2.bin")
+            self.assertEqual(s._turn_history[0]["changes"], [])
 
 
 class TestContextAndCompact(unittest.TestCase):
