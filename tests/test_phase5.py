@@ -202,6 +202,61 @@ class TestCustomCommands(unittest.TestCase):
             self.assertIn("Strict review of auth.py", sent)
             self.assertIn("[template /review (project)]", buf.getvalue())
 
+    def test_discovers_skill_md_flat_and_cloned_repos_with_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            xdg = Path(td, "xdg")
+            # Flat user skill with folded multi-line YAML description
+            flat_skill = xdg / "collider" / "skills" / "verify-gate"
+            flat_skill.mkdir(parents=True)
+            (flat_skill / "SKILL.md").write_text(
+                "---\nname: verification-before-completion\ndescription: >\n  Require fresh test evidence\n  before claiming done.\n---\nRun full tests first.\n",
+                encoding="utf-8",
+            )
+            # Cloned GitHub repo layout: skills/<repo>/skills/<skill>/SKILL.md
+            nested_skill = xdg / "collider" / "skills" / "superpowers" / "skills" / "systematic-debugging"
+            nested_skill.mkdir(parents=True)
+            (nested_skill / "SKILL.md").write_text(
+                "---\ndescription: Four-phase root-cause debugging\n---\nReproduce before fixing.\n",
+                encoding="utf-8",
+            )
+            # Explicit command overrides same-named user skill
+            ucmds = xdg / "collider" / "commands"
+            ucmds.mkdir(parents=True)
+            (ucmds / "systematic-debugging.md").write_text("# Custom debug\nMy custom debug override.", encoding="utf-8")
+
+            # Project skill overrides user skill
+            repo = Path(td, "repo")
+            (repo / ".git").mkdir(parents=True)
+            pskill = repo / ".collider" / "skills" / "verification-before-completion"
+            pskill.mkdir(parents=True)
+            (pskill / "SKILL.md").write_text(
+                "---\ndescription: Repo-specific verify gate\n---\nRun npm test -- --browser.\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "COLLIDER_CONFIG": ""}):
+                cmds = load_custom_commands(repo)
+
+            self.assertIn("verification-before-completion", cmds)
+            self.assertEqual(cmds["verification-before-completion"].source, "project skill")
+            self.assertEqual(cmds["verification-before-completion"].description, "Repo-specific verify gate")
+            self.assertIn("npm test -- --browser", cmds["verification-before-completion"].template)
+
+            self.assertIn("systematic-debugging", cmds)
+            self.assertEqual(cmds["systematic-debugging"].source, "user")
+            self.assertIn("My custom debug override", cmds["systematic-debugging"].template)
+
+            # Without project override, user skill loads with folded multi-line description
+            empty_ws = Path(td, "other")
+            empty_ws.mkdir()
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "COLLIDER_CONFIG": ""}):
+                cmds2 = load_custom_commands(empty_ws)
+            self.assertEqual(cmds2["verification-before-completion"].source, "skill")
+            self.assertEqual(
+                cmds2["verification-before-completion"].description,
+                "Require fresh test evidence before claiming done.",
+            )
+
 
 class TestPromptPhase5(unittest.TestCase):
     def test_dynamic_arg_providers_and_custom_commands_in_completions(self):

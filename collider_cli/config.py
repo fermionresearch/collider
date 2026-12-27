@@ -240,27 +240,65 @@ def load_profiles(
     return dict(profs) if isinstance(profs, dict) else {}
 
 
+def _parse_frontmatter(raw: str) -> Tuple[Dict[str, str], str]:
+    """Parse lightweight YAML frontmatter (`name`, `description`, including multi-line `>`/`|`)."""
+    meta: Dict[str, str] = {}
+    body = raw
+    if not raw.startswith("---"):
+        return meta, body
+    lines = raw.splitlines()
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return meta, body
+
+    cur_key: Optional[str] = None
+    cur_vals: List[str] = []
+
+    def _flush() -> None:
+        nonlocal cur_key, cur_vals
+        if cur_key is not None:
+            joined = " ".join(v.strip() for v in cur_vals if v.strip()).strip()
+            if joined:
+                meta[cur_key] = joined
+        cur_key = None
+        cur_vals = []
+
+    for fline in lines[1:end_idx]:
+        if cur_key is not None and (fline.startswith(" ") or fline.startswith("\t") or not fline.strip()):
+            if fline.strip():
+                cur_vals.append(fline.strip())
+            continue
+        _flush()
+        if ":" not in fline:
+            continue
+        fk, fv = fline.split(":", 1)
+        key = fk.strip().lower()
+        val = fv.strip()
+        if val in (">", "|", ">-", "|-"):
+            cur_key = key
+            cur_vals = []
+        else:
+            val = val.strip("\"'")
+            if val:
+                meta[key] = val
+    _flush()
+    body = "\n".join(lines[end_idx + 1 :]).strip()
+    return meta, body
+
+
 def _parse_command_template(path: Path) -> Tuple[str, str]:
-    """Parse optional YAML-ish frontmatter (`description: ...`) or leading `# Heading` from a `.md` template."""
+    """Parse optional YAML frontmatter (`description: ...`) or leading `# Heading` from a `.md` template."""
     raw = path.read_text(encoding="utf-8", errors="replace").strip()
     if not raw:
         return "", ""
-    desc = ""
-    body = raw
-    if raw.startswith("---"):
-        lines = raw.splitlines()
-        end_idx = None
-        for idx in range(1, len(lines)):
-            if lines[idx].strip() == "---":
-                end_idx = idx
-                break
-        if end_idx is not None:
-            for fline in lines[1:end_idx]:
-                if ":" in fline:
-                    fk, fv = fline.split(":", 1)
-                    if fk.strip().lower() == "description":
-                        desc = fv.strip().strip("\"'")
-            body = "\n".join(lines[end_idx + 1 :]).strip()
+    meta, body = _parse_frontmatter(raw)
+    desc = " ".join(meta.get("description", "").split())
+    if len(desc) > 96:
+        desc = desc[:93].rstrip() + "..."
     if not desc:
         for ln in body.splitlines():
             s = ln.strip()
@@ -270,29 +308,102 @@ def _parse_command_template(path: Path) -> Tuple[str, str]:
     return desc or f"Run custom template {path.name}", body
 
 
+_SKILL_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
+
+
+def _discover_skill_files(base_dir: Path, max_depth: int = 3) -> List[Path]:
+    """Find `SKILL.md` files under `base_dir` up to `max_depth` levels deep.
+
+    Supports both flat layouts (`skills/<name>/SKILL.md`) and cloned GitHub skill
+    repositories (`skills/<repo>/skills/<name>/SKILL.md`).
+    """
+    if not base_dir.is_dir():
+        return []
+    found: List[Path] = []
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_file() and entry.name == "SKILL.md" and depth >= 1:
+                found.append(entry)
+            elif entry.is_dir() and not entry.name.startswith(".") and entry.name not in _SKILL_SKIP_DIRS:
+                _walk(entry, depth + 1)
+
+    _walk(base_dir, 0)
+    return found
+
+
+def _skill_command_name(skill_path: Path, meta: Dict[str, str]) -> Optional[str]:
+    for cand in (meta.get("name", ""), skill_path.parent.name):
+        cleaned = re.sub(r"[\s.]+", "-", cand.strip().lower()).strip("-")
+        if cleaned and _SAFE_CMD_NAME_RE.match(cleaned):
+            return cleaned
+    return None
+
+
 def load_custom_commands(cwd: Optional[str | Path] = None) -> Dict[str, CustomCommand]:
-    """Discover custom `/command` Markdown templates from user and project `commands/` folders.
+    """Discover custom `/command` Markdown templates and `SKILL.md` skills from user and project folders.
 
     Search order (later overrides earlier):
-      1. `~/.config/collider/commands/*.md` (or `$XDG_CONFIG_HOME/collider/commands/*.md`)
-      2. `<git-root>/.collider/commands/*.md`
-      3. `<cwd>/.collider/commands/*.md`
+      1. `~/.config/collider/skills/**/SKILL.md`
+      2. `~/.config/collider/commands/*.md`
+      3. `<git-root>/.collider/skills/**/SKILL.md`
+      4. `<git-root>/.collider/commands/*.md`
+      5. `<cwd>/.collider/skills/**/SKILL.md` and `<cwd>/.collider/commands/*.md`
     """
-    user_dir = user_config_path().parent / "commands"
+    cfg_root = user_config_path().parent
     work = Path(cwd or os.getcwd()).expanduser().resolve()
     root = find_repo_root(work)
 
-    dirs: List[Tuple[str, Path]] = [("user", user_dir)]
+    scopes: List[Tuple[str, Path, Path]] = [
+        ("user", cfg_root / "skills", cfg_root / "commands"),
+    ]
     if root is not None and root != work:
-        dirs.append(("project", root / ".collider" / "commands"))
-    dirs.append(("project", work / ".collider" / "commands"))
+        scopes.append(("project", root / ".collider" / "skills", root / ".collider" / "commands"))
+    scopes.append(("project", work / ".collider" / "skills", work / ".collider" / "commands"))
 
     out: Dict[str, CustomCommand] = {}
-    for source, d in dirs:
-        if not d.is_dir():
+    for scope, skills_dir, cmds_dir in scopes:
+        skill_source = "skill" if scope == "user" else "project skill"
+        for smd in _discover_skill_files(skills_dir):
+            try:
+                raw = smd.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            meta, body = _parse_frontmatter(raw)
+            if not body:
+                continue
+            name = _skill_command_name(smd, meta)
+            if not name:
+                continue
+            desc = " ".join(meta.get("description", "").split())
+            if len(desc) > 96:
+                desc = desc[:93].rstrip() + "..."
+            if not desc:
+                for ln in body.splitlines():
+                    s = ln.strip()
+                    if s:
+                        desc = s.lstrip("#").strip()[:72]
+                        break
+            out[name] = CustomCommand(
+                name=name,
+                description=desc or f"Run skill {name}",
+                template=body,
+                source=skill_source,
+                path=str(smd.resolve()),
+            )
+
+        if not cmds_dir.is_dir():
             continue
         try:
-            entries = sorted(d.glob("*.md"), key=lambda p: p.name.lower())
+            entries = sorted(cmds_dir.glob("*.md"), key=lambda p: p.name.lower())
         except OSError:
             continue
         for md in entries:
@@ -311,7 +422,7 @@ def load_custom_commands(cwd: Optional[str | Path] = None) -> Dict[str, CustomCo
                 name=stem,
                 description=desc,
                 template=body,
-                source=source,
+                source=scope,
                 path=str(md.resolve()),
             )
     return out
@@ -322,10 +433,10 @@ def load_project_instructions(
     *,
     max_bytes: int = DEFAULT_MAX_INSTRUCTION_BYTES,
 ) -> Tuple[str, List[str]]:
-    """Discover project instruction markdown files (`COLLIDER.md`, `AGENTS.md`, `CLAUDE.md`).
+    """Discover global (`~/.config/collider/COLLIDER.md`) and project (`COLLIDER.md`, `AGENTS.md`, `CLAUDE.md`) rules.
 
-    Checks the enclosing git repo root (if inside a git repo) and `cwd`, loading at most one
-    matching file per directory in priority order. Returns `(combined_text, loaded_paths)`.
+    Checks user global `COLLIDER.md`, enclosing git repo root (if inside a git repo), and `cwd`,
+    loading at most one matching file per project directory in priority order. Returns `(combined_text, loaded_paths)`.
     """
     work = Path(cwd or os.getcwd()).expanduser().resolve()
     root = find_repo_root(work)
@@ -340,34 +451,34 @@ def load_project_instructions(
     budget = max(512, int(max_bytes))
     used = 0
 
-    for d in search_dirs:
-        picked: Optional[Path] = None
-        for fname in PROJECT_INSTRUCTION_FILES:
-            cand = d / fname
-            if cand.is_file():
-                picked = cand
-                break
-        if picked is None:
-            continue
+    def _add_file(picked: Path, *, is_global: bool = False) -> None:
+        nonlocal used
         real = str(picked.resolve())
         if real in seen_real:
-            continue
+            return
         seen_real.add(real)
         try:
             text = picked.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
-            continue
+            return
         if not text:
-            continue
-        try:
-            label = os.path.relpath(picked, work)
-            if label.startswith(".."):
+            return
+        if is_global:
+            try:
+                rel_home = picked.resolve().relative_to(Path.home().resolve())
+                label = f"~/{rel_home.as_posix()}"
+            except ValueError:
                 label = str(picked)
-        except ValueError:
-            label = str(picked)
+        else:
+            try:
+                label = os.path.relpath(picked, work)
+                if label.startswith(".."):
+                    label = str(picked)
+            except ValueError:
+                label = str(picked)
         remaining = budget - used
         if remaining <= 0:
-            break
+            return
         encoded = text.encode("utf-8")
         if len(encoded) > remaining:
             text = encoded[:remaining].decode("utf-8", errors="ignore").rstrip()
@@ -375,8 +486,23 @@ def load_project_instructions(
             used = budget
         else:
             used += len(encoded)
-        sections.append(f"## Project instructions ({label})\n{text}")
+        heading = "Global instructions" if is_global else "Project instructions"
+        sections.append(f"## {heading} ({label})\n{text}")
         loaded.append(label)
+
+    global_inst = user_config_path().parent / "COLLIDER.md"
+    if global_inst.is_file():
+        _add_file(global_inst, is_global=True)
+
+    for d in search_dirs:
+        picked: Optional[Path] = None
+        for fname in PROJECT_INSTRUCTION_FILES:
+            cand = d / fname
+            if cand.is_file():
+                picked = cand
+                break
+        if picked is not None:
+            _add_file(picked, is_global=False)
 
     return "\n\n".join(sections), loaded
 

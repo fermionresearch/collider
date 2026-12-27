@@ -150,6 +150,8 @@ class TestConfig(unittest.TestCase):
 class TestProjectInstructions(unittest.TestCase):
     def test_discovers_root_and_subdir_with_priority_and_budget(self):
         with tempfile.TemporaryDirectory() as td:
+            xdg = Path(td, "xdg")
+            xdg.mkdir()
             repo = Path(td, "repo")
             (repo / ".git").mkdir(parents=True)
             (repo / "AGENTS.md").write_text("Always run unit tests.", encoding="utf-8")
@@ -158,16 +160,27 @@ class TestProjectInstructions(unittest.TestCase):
             sub.mkdir()
             (sub / "COLLIDER.md").write_text("Subdir specific rule.", encoding="utf-8")
 
-            text, loaded = load_project_instructions(sub)
-            self.assertEqual(len(loaded), 2)
-            self.assertIn("Always run unit tests.", text)
-            self.assertIn("Subdir specific rule.", text)
-            self.assertNotIn("Ignored because AGENTS.md", text)
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), "COLLIDER_CONFIG": ""}):
+                text, loaded = load_project_instructions(sub)
+                self.assertEqual(len(loaded), 2)
+                self.assertIn("Always run unit tests.", text)
+                self.assertIn("Subdir specific rule.", text)
+                self.assertNotIn("Ignored because AGENTS.md", text)
 
-            # Budget truncation
-            (sub / "COLLIDER.md").write_text("x" * 2000, encoding="utf-8")
-            trunc_text, _ = load_project_instructions(sub, max_bytes=600)
-            self.assertIn("truncated to fit project instruction budget", trunc_text)
+                # Global ~/.config/collider/COLLIDER.md loads before project instructions
+                gdir = xdg / "collider"
+                gdir.mkdir(parents=True)
+                (gdir / "COLLIDER.md").write_text("Global self-check gate: run tests fresh.", encoding="utf-8")
+                gtext, gloaded = load_project_instructions(sub)
+                self.assertEqual(len(gloaded), 3)
+                self.assertIn("Global instructions", gtext)
+                self.assertIn("Global self-check gate: run tests fresh.", gtext)
+                self.assertLess(gtext.index("Global self-check gate"), gtext.index("Always run unit tests."))
+
+                # Budget truncation
+                (sub / "COLLIDER.md").write_text("x" * 2000, encoding="utf-8")
+                trunc_text, _ = load_project_instructions(sub, max_bytes=600)
+                self.assertIn("truncated to fit project instruction budget", trunc_text)
 
     def test_build_system_prompt_places_instructions_before_cwd(self):
         prompt = build_system_prompt("/work/repo", project_instructions="## Project instructions\nUse pytest.")
