@@ -328,6 +328,49 @@ class TestWebToolsHardening(_IsolatedEnv):
             self.assertEqual(os.environ.get("COLLIDER_SEARCH_URL"), "http://127.0.0.1:7777/s")
 
 
+class TestResumeKeepsWorkspace(_IsolatedEnv):
+    def _save_elsewhere(self):
+        self.ws_here = self.tmp / "here"
+        self.ws_other = self.tmp / "other"
+        self.ws_here.mkdir()
+        self.ws_other.mkdir()
+        save_session([{"role": "user", "content": "t"}, {"role": "assistant", "content": "r"}],
+                     cwd=str(self.ws_other), model="neutrino-2", name="other-sess")
+
+    def test_cli_resume_stays_in_current_folder_and_warns(self):
+        self._save_elsewhere()
+        os.chdir(self.ws_here)
+        err = io.StringIO()
+        with ScriptedServer([{"content": "ok"}]) as srv, mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
+            main(["cli", "--base-url", srv.base_url, "--no-autostart", "--no-config", "--resume", "other-sess", "next"])
+            sys_msg = srv.chat_bodies()[0]["messages"][0]["content"]
+        self.assertIn(f"Current working directory: {self.ws_here}", sys_msg)
+        self.assertIn(f"saved in {self.ws_other}", err.getvalue())
+        self.assertIn("--use-session-cwd", err.getvalue())
+
+    def test_cli_resume_with_flag_switches(self):
+        self._save_elsewhere()
+        os.chdir(self.ws_here)
+        with ScriptedServer([{"content": "ok"}]) as srv, mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()):
+            main(["cli", "--base-url", srv.base_url, "--no-autostart", "--no-config", "--resume", "other-sess",
+                  "--use-session-cwd", "next"])
+            sys_msg = srv.chat_bodies()[0]["messages"][0]["content"]
+        self.assertIn(f"Current working directory: {self.ws_other}", sys_msg)
+
+    def test_repl_resume_stays_unless_cd(self):
+        self._save_elsewhere()
+        os.chdir(self.ws_here)
+        inputs = iter(["/resume other-sess", "/resume other-sess --cd", "/exit"])
+        buf = io.StringIO()
+        with ScriptedServer([]) as srv, mock.patch("sys.stdout", buf):
+            run_agent_session(ColliderClient(base_url=srv.base_url), _registry(), interactive=True,
+                              input_fn=lambda _p="": next(inputs))
+        out = buf.getvalue()
+        first, second = out.split("Resumed session: other-sess", 2)[1:]
+        self.assertIn(f"stays {self.ws_here}", first)
+        self.assertIn(f"Workspace switched: {self.ws_other}", second)
+
 
 if __name__ == "__main__":
     unittest.main()

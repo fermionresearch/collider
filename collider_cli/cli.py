@@ -226,6 +226,11 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         metavar="URL",
         help="Search endpoint for the web_search tool (SearXNG-style JSON API; default DuckDuckGo Lite)",
     )
+    p.add_argument(
+        "--use-session-cwd",
+        action="store_true",
+        help="With --resume/--continue, switch the workspace to the folder the session was saved in",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -641,11 +646,28 @@ def _cmd_run(args) -> int:
             if resumed is None:
                 raise RuntimeError(f"No saved session found for {os.getcwd()}.")
 
+        # The workspace (the folder tools may change without asking) is the folder Collider was started in.
+        # A session saved in another folder only moves it there with --use-session-cwd.
         workspace_cwd = os.getcwd()
         if resumed and resumed.get("cwd"):
             rec_cwd = str(resumed["cwd"]).strip()
-            if rec_cwd and os.path.isdir(rec_cwd):
-                workspace_cwd = os.path.realpath(rec_cwd)
+            if rec_cwd and os.path.realpath(rec_cwd) != os.path.realpath(workspace_cwd):
+                if getattr(args, "use_session_cwd", False) and os.path.isdir(rec_cwd):
+                    workspace_cwd = os.path.realpath(rec_cwd)
+                    print(f"[collider] Workspace switched to the session's folder: {workspace_cwd}", file=sys.stderr)
+                    if not getattr(args, "no_config", False):
+                        resolve_repo_trust(
+                            workspace_cwd,
+                            trust_flag=bool(getattr(args, "trust_repo_config", False)),
+                            interactive=_stdin_is_interactive(),
+                            ask=_ask_on_tty,
+                        )
+                else:
+                    print(
+                        f"[collider] Note: this session was saved in {rec_cwd}; the workspace stays {workspace_cwd} "
+                        "(pass --use-session-cwd to switch).",
+                        file=sys.stderr,
+                    )
 
         proj_text = None
         proj_sources: List[str] = []

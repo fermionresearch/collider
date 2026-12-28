@@ -1320,6 +1320,7 @@ class AgentSession:
         self._custom_system_prompt = system_prompt
         self._project_instructions = project_instructions
         self._last_resume_cwd_change: Tuple[Optional[str], Optional[str]] = (None, None)
+        self._last_resume_other_cwd: Optional[str] = None
         self.system_prompt = build_system_prompt(
             self.cwd,
             system_prompt,
@@ -2124,15 +2125,22 @@ class AgentSession:
         self.session_created_at = rec.get("created_at")
         return rec
 
-    def load_from_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
-        """Replace current conversation messages with a previously saved session record."""
+    def load_from_record(self, record: Dict[str, Any], *, switch_cwd: bool = False) -> Dict[str, Any]:
+        """Replace current conversation messages with a previously saved session record.
+
+        The workspace stays the current folder; `switch_cwd=True` (`/resume <ref> --cd`) moves it to the
+        folder the session was saved in. A differing saved folder is reported in `_last_resume_other_cwd`.
+        """
         switched_cwd: Optional[str] = None
         missing_cwd: Optional[str] = None
+        self._last_resume_other_cwd = None
         rec_cwd = str(record.get("cwd") or "").strip()
         if rec_cwd:
             if os.path.isdir(rec_cwd):
                 target = os.path.realpath(rec_cwd)
-                if target != os.path.realpath(self.cwd):
+                if target != os.path.realpath(self.cwd) and not switch_cwd:
+                    self._last_resume_other_cwd = target
+                elif target != os.path.realpath(self.cwd):
                     self.cwd = target
                     if self._custom_system_prompt is None:
                         proj_text, _ = load_project_instructions(self.cwd)
@@ -4877,8 +4885,13 @@ def run_agent_session(
                     continue
                 if cmd == "/resume":
                     ref = text[len("/resume"):].strip()
+                    want_cd = False
+                    ref_parts = ref.split()
+                    if "--cd" in ref_parts:
+                        want_cd = True
+                        ref = " ".join(t for t in ref_parts if t != "--cd")
                     if not ref:
-                        print("Usage: /resume <id|name>  (run /sessions all to list all workspaces)")
+                        print("Usage: /resume <id|name> [--cd]  (--cd switches to the session's folder; /sessions all lists all workspaces)")
                         recent = _resume_completion_items(session.cwd, "", limit=8)
                         if recent:
                             print("Recent sessions:")
@@ -4887,7 +4900,7 @@ def run_agent_session(
                         continue
                     try:
                         rec = load_session(ref, cwd=session.cwd)
-                        session.load_from_record(rec)
+                        session.load_from_record(rec, switch_cwd=want_cd)
                         switched_cwd, missing_cwd = session._last_resume_cwd_change
                         label = rec.get("name") or rec.get("id")
                         turns = sum(1 for m in session.messages if m.get("role") == "user")
@@ -4898,6 +4911,9 @@ def run_agent_session(
                             print(_c(DIM, f"  Workspace switched: {switched_cwd}", color))
                         elif missing_cwd:
                             print(_c(YELLOW, f"  Note: saved workspace not found ({missing_cwd}); staying in {session.cwd}", color))
+                        elif session._last_resume_other_cwd:
+                            print(_c(YELLOW, f"  Note: this session was saved in {session._last_resume_other_cwd}; the workspace "
+                                             f"stays {session.cwd} (use /resume {ref} --cd to switch)", color))
                         recap = format_resume_summary(session, rec, color=color)
                         if recap:
                             print(recap)
