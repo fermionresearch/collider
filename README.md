@@ -18,6 +18,8 @@ That gives you `fermion` (chat, Studio UI and the OpenAI-compatible server) and 
 
 To upgrade later, run `collider update` (or `fermion update`). It uses the tool you installed with (pip, pipx or `uv tool`); `collider --version` says when a newer release exists.
 
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
 ## Quickstart
 
 ```bash
@@ -63,6 +65,7 @@ collider --theme cyberpunk
 collider --kv auto --ctx 32k          # Fermion-KV (Balanced), default
 collider --kv compact --ctx 131k      # Fermion-KV (Compact), lowest memory at 131K
 collider --kv fp16                    # FP16 (Standard) cache
+collider --kv fkv5                    # NVIDIA Ampere or newer, opt-in: Fermion-KV v5
 ```
 
 In an interactive session:

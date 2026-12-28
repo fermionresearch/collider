@@ -97,10 +97,9 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         choices=list(KV_PUBLIC_CHOICES),
         help=(
             "KV cache mode when auto-starting `fermion serve`: "
-            "auto (context-aware default: Fermion-KV Balanced for 32K/65K, Compact at 131K), "
-            "compact (Fermion-KV Compact for ultra-low RAM), balanced (Fermion-KV Balanced), "
-            "fp16 (standard uncompressed FP16). NVIDIA GPUs: auto picks BF16 or the 4-bit Fermion-KV cache by what fits "
-            "GPU memory (the context, then more conversations at once); compact and balanced always use the 4-bit cache"
+            "auto (default; Apple silicon: Balanced for 32K/65K, Compact at 131K; NVIDIA: BF16 or 4-bit), "
+            "compact, balanced, fp16 (standard uncompressed BF16/FP16), fkv5 (opt-in, NVIDIA Ampere or newer: "
+            "Fermion-KV v5, 17%% smaller than the 4-bit cache)"
         ),
     )
     p.add_argument(
