@@ -502,10 +502,12 @@ def resolve_repo_trust(
             set_session_repo_trust(cwd, True)
             return True
     set_session_repo_trust(cwd, False)
-    w(
-        f"Ignoring untrusted repository settings ({', '.join(wanted)}) from {root}; "
-        "rerun interactively to review them, or pass --trust-repo-config"
+    hint = (
+        "pass --trust-repo-config to apply them for one run"
+        if interactive and ask is not None
+        else "rerun interactively to review them, or pass --trust-repo-config"
     )
+    w(f"Ignoring untrusted repository settings ({', '.join(wanted)}) from {root}; {hint}")
     return False
 
 
