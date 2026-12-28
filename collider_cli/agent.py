@@ -1378,6 +1378,8 @@ class AgentSession:
             )
 
     _WRITE_TOOLS = {"write_file": ("path",), "edit_file": ("path",), "delete_file": ("path",), "move_file": ("src", "dst")}
+    # Built-in tools that reach the network: asked for in `edits`/`ask` modes, like `curl`/`wget` in the terminal.
+    _NETWORK_TOOLS = ("web_search", "web_fetch")
 
     def _is_outside(self, raw_path: str, base: Optional[str] = None) -> Optional[str]:
         """The resolved path when it is outside the workspace (symlinks followed), else None."""
@@ -1458,6 +1460,9 @@ class AgentSession:
             if risk or fn_name == "start_process":
                 return f"run shell command ({risk or 'background process'}): {cmd[:120]}"
             return None
+        if fn_name in self._NETWORK_TOOLS:
+            target = a.get("url") or a.get("query") or ""
+            return f"network request ({fn_name}): {str(target)[:120]}"
         if fn_name == "delete_file" and self.approval in ("edits", "ask"):
             target = a.get("path") or "file"
             return f"delete_file on {target}"

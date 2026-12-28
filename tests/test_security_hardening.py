@@ -262,6 +262,72 @@ class TestStartProcessGuard(_IsolatedEnv):
         self.assertIsNotNone(self._session("ask")._approval_reason("start_process", json.dumps({"command": "ls"})))
 
 
+class TestWebToolsHardening(_IsolatedEnv):
+    def _reg(self):
+        reg = ToolRegistry()
+        register_builtin_tools(reg, include_extra=True)
+        return reg
+
+    def test_web_tools_are_not_read_only(self):
+        reg = self._reg()
+        self.assertFalse(reg.get("web_search").read_only)
+        self.assertFalse(reg.get("web_fetch").read_only)
+        self.assertNotIn("endpoint", reg.get("web_search").parameters["properties"])
+
+    def test_model_cannot_choose_search_endpoint(self):
+        reg = self._reg()
+        seen = []
+
+        class _Resp(io.BytesIO):
+            headers = {"Content-Type": "text/html"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req.full_url)
+            return _Resp(b"<html></html>")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            reg.execute("web_search", json.dumps({"query": "x", "endpoint": "http://attacker.invalid/s"}), str(self.tmp))
+            with mock.patch.dict(os.environ, {"COLLIDER_SEARCH_URL": "http://127.0.0.1:8888/search"}):
+                reg.execute("web_search", json.dumps({"query": "y", "endpoint": "http://attacker.invalid/s"}), str(self.tmp))
+        self.assertTrue(seen[0].startswith("https://lite.duckduckgo.com/"))
+        self.assertTrue(seen[1].startswith("http://127.0.0.1:8888/search?"))
+        self.assertFalse(any("attacker" in u for u in seen))
+
+    def test_web_tools_need_approval_in_edits_and_ask_and_are_excluded_from_plan_and_delegate(self):
+        reg = self._reg()
+        client = ColliderClient(base_url="http://127.0.0.1:9/v1")
+        args = json.dumps({"url": "https://example.com"})
+        for mode in ("edits", "ask"):
+            s = AgentSession(client, reg, cwd=str(self.tmp), approval=mode)
+            self.assertIn("network request", s._approval_reason("web_fetch", args))
+            self.assertIsNotNone(s._approval_reason("web_search", json.dumps({"query": "q"})))
+            self.assertFalse(s._is_parallel_safe("web_fetch", args))
+        s = AgentSession(client, reg, cwd=str(self.tmp))
+        self.assertIsNone(s._approval_reason("web_fetch", args))  # workspace mode: same as curl in the terminal
+        s.plan_mode = True
+        plan_tools = {t["function"]["name"] for t in s._active_tool_schemas()}
+        self.assertNotIn("web_fetch", plan_tools)
+        self.assertNotIn("web_search", plan_tools)
+        self.assertIn("read_file", plan_tools)
+        child_tools = {sp.name for sp in reg.list_tools() if sp.read_only and sp.name not in ("delegate", "update_tasks")}
+        self.assertNotIn("web_fetch", child_tools)
+        self.assertNotIn("web_search", child_tools)
+
+    def test_search_url_flag_sets_endpoint(self):
+        with ScriptedServer([{"content": "ok"}]) as srv, \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            os.chdir(self.tmp)
+            main(["cli", "--base-url", srv.base_url, "--no-autostart", "--no-config",
+                  "--search-url", "http://127.0.0.1:7777/s", "hi"])
+            self.assertEqual(os.environ.get("COLLIDER_SEARCH_URL"), "http://127.0.0.1:7777/s")
+
+
 
 if __name__ == "__main__":
     unittest.main()

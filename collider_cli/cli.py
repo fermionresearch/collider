@@ -220,6 +220,12 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
             "for this run without asking (by default they need a one-time interactive trust)"
         ),
     )
+    p.add_argument(
+        "--search-url",
+        default=None,
+        metavar="URL",
+        help="Search endpoint for the web_search tool (SearXNG-style JSON API; default DuckDuckGo Lite)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -493,6 +499,8 @@ def _apply_config(
     cwd: Optional[str] = None,
 ) -> None:
     """Apply user/project config values with precedence: CLI > env > project config > user config > defaults."""
+    if getattr(args, "search_url", None):
+        os.environ["COLLIDER_SEARCH_URL"] = str(args.search_url).strip()
     if getattr(args, "no_config", False):
         if getattr(args, "profile", None):
             raise RuntimeError(f"Cannot use --profile {args.profile!r} together with --no-config.")
