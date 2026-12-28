@@ -1396,7 +1396,7 @@ class AgentSession:
             return []
         if not isinstance(a, dict):
             return []
-        if fn_name == "terminal" and self.registry is not None and getattr(self.registry.get("terminal"), "source", "") == "builtin":
+        if fn_name in ("terminal", "start_process") and self.registry is not None and getattr(self.registry.get(fn_name), "source", "") == "builtin":
             cmd = a.get("command")
             if not isinstance(cmd, str):
                 return []

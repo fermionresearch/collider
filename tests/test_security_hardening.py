@@ -225,6 +225,43 @@ class TestRepoConfigTrust(_IsolatedEnv):
         self.assertFalse(seen["expand_env"])
 
 
+class TestStartProcessGuard(_IsolatedEnv):
+    def _session(self, approval="workspace"):
+        reg = ToolRegistry()
+        register_builtin_tools(reg, include_extra=True)
+        ws = self.tmp / "ws"
+        ws.mkdir(exist_ok=True)
+        return AgentSession(ColliderClient(base_url="http://127.0.0.1:9/v1"), reg, cwd=str(ws), approval=approval)
+
+    def test_start_process_outside_workspace_write_is_caught(self):
+        s = self._session()
+        outside = str(self.tmp / "elsewhere" / "victim.txt")
+        args = json.dumps({"command": f"rm -f {outside}"})
+        self.assertEqual(s._outside_paths("start_process", args), [outside])
+        self.assertEqual(s._outside_paths("terminal", args), [outside])
+        self.assertFalse(s._allowed_outside("start_process", s._outside_paths("start_process", args)))
+        self.assertEqual(s._outside_paths("start_process", json.dumps({"command": "rm -f inside.txt"})), [])
+
+    def test_start_process_blocked_in_a_turn_without_confirmation(self):
+        victim = self.tmp / "victim.txt"
+        victim.write_text("keep")
+        args = json.dumps({"command": f"rm -f {victim}"})
+        with ScriptedServer([{"tool_calls": [{"name": "start_process", "arguments": args}]}, {"content": "ok"}]) as srv:
+            reg = ToolRegistry()
+            register_builtin_tools(reg, include_extra=True)
+            ws = self.tmp / "ws2"
+            ws.mkdir()
+            s = AgentSession(ColliderClient(base_url=srv.base_url), reg, cwd=str(ws))
+            s.run_turn("go", out_stream=io.StringIO(), err_stream=io.StringIO())
+            tool_msgs = [m for m in srv.chat_bodies()[1]["messages"] if m.get("role") == "tool"]
+        self.assertTrue(victim.exists())
+        self.assertIn("outside the workspace", tool_msgs[0]["content"])
+
+    def test_start_process_follows_approval_modes(self):
+        self.assertIsNotNone(self._session("edits")._approval_reason("start_process", json.dumps({"command": "ls"})))
+        self.assertIsNotNone(self._session("ask")._approval_reason("start_process", json.dumps({"command": "ls"})))
+
+
 
 if __name__ == "__main__":
     unittest.main()
