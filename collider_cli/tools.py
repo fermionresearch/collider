@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -27,6 +28,8 @@ MAX_TOOL_OUTPUT_CHARS = 16000
 MAX_READ_BYTES = 8 * 1024 * 1024
 MAX_FULL_READ_BYTES = 2 * 1024 * 1024  # larger files are read line by line, never whole
 MAX_COUNT_SCAN_CHARS = 256 * 1024 * 1024  # past this, read_file stops counting lines
+MAX_VIEW_IMAGE_BYTES = 10 * 1024 * 1024
+VIEW_IMAGE_SENTINEL = "__collider_image__"
 
 _MAGIC = [
     (b"\x89PNG\r\n\x1a\n", "PNG image"), (b"\xff\xd8\xff", "JPEG image"), (b"GIF8", "GIF image"),
@@ -39,12 +42,85 @@ _MAGIC = [
 
 
 def _binary_kind(head: bytes) -> str:
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "WebP image"
     for sig, name in _MAGIC:
         if head.startswith(sig):
             return name
     if len(head) > 12 and head[4:8] == b"ftyp":
         return "MP4/MOV video"
     return ""
+
+
+def _probe_image(path: Path) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
+    """Detect image MIME type and best-effort (width, height) using stdlib only."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return None, None
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        dims = None
+        if len(head) >= 24 and head[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", head[16:24])
+            if w > 0 and h > 0:
+                dims = (w, h)
+        return "image/png", dims
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        dims = None
+        if len(head) >= 10:
+            w, h = struct.unpack("<HH", head[6:10])
+            if w > 0 and h > 0:
+                dims = (w, h)
+        return "image/gif", dims
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        dims = None
+        if len(head) >= 30 and head[12:16] == b"VP8X":
+            w = 1 + int.from_bytes(head[24:27], "little")
+            h = 1 + int.from_bytes(head[27:30], "little")
+            if w > 0 and h > 0:
+                dims = (w, h)
+        elif len(head) >= 30 and head[12:16] == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", head[26:30])
+            w &= 0x3FFF
+            h &= 0x3FFF
+            if w > 0 and h > 0:
+                dims = (w, h)
+        elif len(head) >= 25 and head[12:16] == b"VP8L" and head[20] == 0x2F:
+            bits = int.from_bytes(head[21:25], "little")
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            if w > 0 and h > 0:
+                dims = (w, h)
+        return "image/webp", dims
+    if head.startswith(b"\xff\xd8\xff"):
+        dims = None
+        i = 2
+        n = len(head)
+        while i + 4 <= n:
+            if head[i] != 0xFF:
+                break
+            while i < n and head[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = head[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", head[i : i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and seg_len >= 7:
+                h, w = struct.unpack(">HH", head[i + 3 : i + 7])
+                if w > 0 and h > 0:
+                    dims = (w, h)
+                break
+            i += seg_len
+        return "image/jpeg", dims
+    return None, None
 
 
 def _looks_binary(head: bytes) -> bool:
@@ -1028,6 +1104,9 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
             head = fh.read(8192)
         if _looks_binary(head):
             kind = _binary_kind(head)
+            if kind in ("PNG image", "JPEG image", "GIF image", "WebP image"):
+                return json.dumps({"error": f"Binary file, not text: {p} ({size} bytes, {kind}). "
+                                            "Use the view_image tool to visually inspect image files."})
             return json.dumps({"error": f"Binary file, not text: {p} ({size} bytes{', ' + kind if kind else ''}). "
                                         "Use the terminal (for example `file`, `xxd | head`, or a Python script) to inspect it."})
         if start is None and end is None:
@@ -1633,7 +1712,55 @@ def register_builtin_tools(registry: ToolRegistry, *, include_extra: bool = Fals
                 return json.dumps({"error": "delegate is only available inside an active AgentSession"})
             return registry._delegate_cb(task, max_steps)
 
+        def _view_image(args: Dict[str, Any], base_dir: str) -> str:
+            raw_path = str(args.get("path") or "").strip()
+            if not raw_path:
+                return json.dumps({"error": "path is required"})
+            p = _resolve_path(raw_path, base_dir)
+            if not p.exists():
+                return json.dumps({"error": f"Image file not found: {p}"})
+            if p.is_dir():
+                return json.dumps({"error": f"Path is a directory, not an image file: {p}"})
+            if not p.is_file():
+                return json.dumps({"error": f"Not a regular file: {p}"})
+            size = p.stat().st_size
+            if size <= 0:
+                return json.dumps({"error": f"Image file is empty: {p}"})
+            if size > MAX_VIEW_IMAGE_BYTES:
+                return json.dumps({
+                    "error": f"Image file exceeds {MAX_VIEW_IMAGE_BYTES // (1024 * 1024)} MB limit: {p} ({size} bytes)"
+                })
+            mime, dims = _probe_image(p)
+            if not mime:
+                return json.dumps({
+                    "error": f"Unsupported image format (expected PNG, JPEG, WebP, or GIF): {p}"
+                })
+            info: Dict[str, Any] = {
+                "path": str(p),
+                "mime": mime,
+                "bytes": size,
+            }
+            if dims is not None:
+                info["width"], info["height"] = dims
+            return json.dumps({"ok": True, VIEW_IMAGE_SENTINEL: info}, ensure_ascii=False)
+
         for spec in (
+            ToolSpec(
+                name="view_image",
+                description=(
+                    "Visually inspect a local PNG, JPEG, WebP, or GIF image file (renders, sprite strips, "
+                    "screenshots, diagrams). Loads the image directly into context for vision models."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute or relative path to the image file."},
+                    },
+                    "required": ["path"],
+                },
+                handler=_view_image,
+                read_only=True,
+            ),
             ToolSpec(
                 name="glob_files",
                 description="Find files matching a glob pattern (e.g. '*.py' or 'src/**/*.ts') under a directory.",

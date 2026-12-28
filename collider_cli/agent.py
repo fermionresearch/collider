@@ -93,7 +93,8 @@ SYSTEM_PROMPT_BASE = (
     "- Use tools whenever the user asks to inspect files, modify code, search a directory, or run commands.\n"
     "- Do NOT call tools for simple conversational prompts.\n"
     "- Prefer read_file, edit_file, write_file, glob_files, and search_files over shell cat/sed/python file-editing one-liners so edits get clean diffs and /undo checkpoints.\n"
-    "- Prefer read_file before edit_file, keep edits minimal and exact, and verify results with real tool output."
+    "- Prefer read_file before edit_file, keep edits minimal and exact, and verify results with real tool output.\n"
+    "- When view_image is available, use it to visually inspect rendered stills, sprite strips, screenshots, or other PNG/JPEG/WebP/GIF images directly."
 )
 
 # Chat mode (`collider chat`, `--no-tools`): no tools are sent, so the prompt must not promise any.
@@ -605,6 +606,39 @@ IMAGE_MIME_TYPES = {
 def _image_block_from_bytes(data: bytes, mime: str) -> Dict[str, Any]:
     b64 = base64.b64encode(data).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+
+
+def _tool_image_message_content(tool_out: str) -> Optional[Tuple[List[Dict[str, Any]], str]]:
+    """Convert a `view_image` sentinel JSON result into multi-part tool content + terminal note."""
+    if '"__collider_image__"' not in tool_out:
+        return None
+    try:
+        parsed = json.loads(tool_out)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("__collider_image__"), dict):
+        return None
+    info = parsed["__collider_image__"]
+    img_path = Path(str(info.get("path") or ""))
+    mime = str(info.get("mime") or "")
+    if not mime or not img_path.is_file():
+        return None
+    try:
+        data = img_path.read_bytes()
+    except OSError:
+        return None
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        return None
+    w = info.get("width")
+    h = info.get("height")
+    dims_str = f"{w}x{h}, " if (isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0) else ""
+    kb = len(data) / 1024.0
+    text_desc = f"Image loaded: {img_path} ({dims_str}{kb:.1f} KB, {mime})"
+    parts = [
+        {"type": "text", "text": text_desc},
+        _image_block_from_bytes(data, mime),
+    ]
+    return parts, f"image {dims_str}{kb:.1f} KB"
 
 
 def expand_mentions(text: str, cwd: str) -> Tuple[str, List[str], List[Dict[str, Any]]]:
@@ -1732,7 +1766,7 @@ class AgentSession:
             tool_results: Dict[str, str] = {}
             for m in non_sys[last_u_idx + 1:]:
                 if m.get("role") == "tool" and m.get("tool_call_id"):
-                    tool_results[str(m["tool_call_id"])] = str(m.get("content") or "")
+                    tool_results[str(m["tool_call_id"])] = self._extract_text(m.get("content"))
 
             trace_lines: List[str] = []
             for m in non_sys[last_u_idx + 1:]:
@@ -2403,12 +2437,17 @@ class AgentSession:
         """Shorten the oldest tool outputs (all but the last few), keeping tool identity + head & tail."""
         keep_n = self._default_keep_last_tools() if keep_last is None else max(0, int(keep_last))
         keep_chars = self._trimmed_tool_chars()
-        idx = [
-            i for i, m in enumerate(self.messages)
-            if m.get("role") == "tool"
-            and len(str(m.get("content") or "")) > keep_chars + 120
-            and not str(m.get("content") or "").endswith(self.TRIMMED_NOTE)
-        ]
+
+        def _is_trimmable_tool(m: Dict[str, Any]) -> bool:
+            if m.get("role") != "tool":
+                return False
+            raw = m.get("content")
+            if isinstance(raw, list):
+                return any(isinstance(p, dict) and p.get("type") == "image_url" for p in raw)
+            s = str(raw or "")
+            return len(s) > keep_chars + 120 and not s.endswith(self.TRIMMED_NOTE)
+
+        idx = [i for i, m in enumerate(self.messages) if _is_trimmable_tool(m)]
         if len(idx) <= keep_n:
             return False
         labels = self._tool_call_label_map()
@@ -2416,14 +2455,23 @@ class AgentSession:
         tail_n = keep_chars - head_n
         for i in idx[: max(1, (len(idx) - keep_n + 1) // 2)]:
             m = self.messages[i]
-            c = str(m.get("content") or "")
             tc_lbl = labels.get(str(m.get("tool_call_id") or "")) or str(m.get("name") or "tool")
-            omitted = max(0, len(c) - (head_n + tail_n))
-            trimmed_body = (
-                f"[trimmed {tc_lbl} — {omitted:,} chars omitted]\n"
-                f"{c[:head_n]}\n...\n{c[-tail_n:]}\n"
-                f"{self.TRIMMED_NOTE}"
-            )
+            raw = m.get("content")
+            if isinstance(raw, list):
+                summary_txt = self._extract_text(raw).strip()
+                trimmed_body = (
+                    f"[trimmed {tc_lbl} — image omitted from older turn]\n"
+                    f"{summary_txt[:keep_chars]}\n"
+                    f"{self.TRIMMED_NOTE}"
+                )
+            else:
+                c = str(raw or "")
+                omitted = max(0, len(c) - (head_n + tail_n))
+                trimmed_body = (
+                    f"[trimmed {tc_lbl} — {omitted:,} chars omitted]\n"
+                    f"{c[:head_n]}\n...\n{c[-tail_n:]}\n"
+                    f"{self.TRIMMED_NOTE}"
+                )
             self.messages[i] = dict(m, content=trimmed_body)
         return True
 
@@ -2964,7 +3012,11 @@ class AgentSession:
                     nonlocal wrap_up
                     self._tool_counts[fn_name] = self._tool_counts.get(fn_name, 0) + 1
                     is_err = tool_out.startswith('{"error"')
-                    note = f"  ({len(tool_out)} chars, {ms:.0f}ms{', error' if is_err else ''})\n"
+                    img_payload = _tool_image_message_content(tool_out) if (not is_err and fn_name == "view_image") else None
+                    if img_payload is not None:
+                        note = f"  ({img_payload[1]}, {ms:.0f}ms)\n"
+                    else:
+                        note = f"  ({len(tool_out)} chars, {ms:.0f}ms{', error' if is_err else ''})\n"
                     t_stream.write(_c(DIM, note, t_color))
                     if outside and is_err and tool_out.startswith('{"error": "not allowed'):
                         t_stream.write(_c(YELLOW, f"    blocked: {', '.join(outside)} is outside the workspace\n", t_color))
@@ -3004,12 +3056,25 @@ class AgentSession:
                         tool_out += (f"\n[Collider: this exact call has returned this exact result {repeats[key]} times "
                                      "in this turn. Repeating it will not change anything. Try something different, or "
                                      "answer with what you have.]")
+                    msg_content: Any = tool_out
+                    if img_payload is not None:
+                        parts_out = list(img_payload[0])
+                        if repeats[key] >= LOOP_WARN_AT:
+                            parts_out.append({
+                                "type": "text",
+                                "text": (
+                                    f"[Collider: this exact call has returned this exact result {repeats[key]} times "
+                                    "in this turn. Repeating it will not change anything. Try something different, or "
+                                    "answer with what you have.]"
+                                ),
+                            })
+                        msg_content = parts_out
                     self.messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": tc_obj.get("id"),
                             "name": fn_name,
-                            "content": tool_out,
+                            "content": msg_content,
                         }
                     )
 

@@ -331,6 +331,73 @@ class TestPhase15(unittest.TestCase):
                 saved = list_sessions(cwd=str(ws), limit=10)
             self.assertEqual(len(saved), 1)
 
+    def test_view_image_tool_and_multimodal_history(self):
+        import struct
+        from collider_cli.tools import register_builtin_tools
+
+        # Minimal valid 4x3 PNG (signature + IHDR + empty IDAT + IEND)
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + struct.pack(">IIBBBBB", 4, 3, 8, 2, 0, 0, 0)
+            + b"\x00\x00\x00\x00"
+            + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        reg = ToolRegistry()
+        register_builtin_tools(reg, include_extra=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "strip.png"
+            img.write_bytes(png_bytes)
+            txt = Path(td) / "notes.txt"
+            txt.write_text("hello", encoding="utf-8")
+
+            # read_file on a PNG should hint view_image
+            rf_out = reg.execute("read_file", {"path": str(img)}, td)
+            self.assertIn("view_image", rf_out)
+
+            # view_image rejects text files and missing files
+            self.assertIn("Unsupported image format", reg.execute("view_image", {"path": str(txt)}, td))
+            self.assertIn("not found", reg.execute("view_image", {"path": "missing.png"}, td))
+
+            # End-to-end tool execution sends [text, image_url] to server
+            replies = [
+                {"content": "", "tool_calls": [{"id": "c_img", "name": "view_image", "arguments": json.dumps({"path": "strip.png"})}]},
+                {"content": "I see a 4x3 PNG strip."},
+            ]
+            with ScriptedServer(replies) as srv:
+                sess = AgentSession(ColliderClient(base_url=srv.base_url), reg, cwd=td, context_window=32768)
+                out = io.StringIO()
+                err = io.StringIO()
+                sess.run_turn("Inspect strip.png", out_stream=out, err_stream=err, interactive=False)
+                self.assertIn("4x3 PNG", out.getvalue())
+
+                # Verify second server call received multimodal role="tool" message
+                second_req = srv.requests[1]["body"]
+                tool_msgs = [m for m in second_req["messages"] if m.get("role") == "tool"]
+                self.assertEqual(len(tool_msgs), 1)
+                parts = tool_msgs[0]["content"]
+                self.assertIsInstance(parts, list)
+                self.assertEqual(parts[0]["type"], "text")
+                self.assertIn("4x3", parts[0]["text"])
+                self.assertEqual(parts[1]["type"], "image_url")
+                self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+                # /ask handoff must extract text cleanly, never leaking base64
+                handoff = sess.build_ask_handoff("check my work")
+                self.assertIsNotNone(handoff)
+                self.assertNotIn("data:image/png;base64", handoff)
+
+                # _trim_old_tool_outputs omits old image_url payloads cleanly
+                for i in range(4):
+                    sess.messages.append({"role": "tool", "tool_call_id": f"tx{i}", "name": "read_file", "content": "Z" * 1000})
+                self.assertTrue(sess._trim_old_tool_outputs(keep_last=2))
+                trimmed_img_msg = [m for m in sess.messages if m.get("tool_call_id") == "c_img"][0]
+                self.assertIsInstance(trimmed_img_msg["content"], str)
+                self.assertIn("image omitted", trimmed_img_msg["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
