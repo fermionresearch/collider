@@ -30,7 +30,7 @@ from .client import (
     stop_local_server,
     unload_other_local_profiles,
 )
-from .config import load_config, load_custom_commands, load_profiles, load_project_instructions
+from .config import load_config, load_custom_commands, load_profiles, load_project_instructions, resolve_repo_trust
 from .hooks import load_hooks
 from .mcp import MCPServerBridge, load_mcp_servers_from_config
 from .sessions import latest_session, load_session
@@ -60,6 +60,7 @@ def _build_registry(
     all_tools: bool,
     tool_modules: List[str],
     mcp_config: Optional[str],
+    mcp_expand_env: bool = True,
 ) -> tuple[Optional[ToolRegistry], List[MCPServerBridge]]:
     bridges: List[MCPServerBridge] = []
     if no_tools and not tool_modules and not mcp_config:
@@ -70,7 +71,7 @@ def _build_registry(
     for mod in tool_modules:
         reg.load_plugin_module(mod)
     if mcp_config:
-        bridges.extend(load_mcp_servers_from_config(mcp_config, reg))
+        bridges.extend(load_mcp_servers_from_config(mcp_config, reg, expand_env=mcp_expand_env))
     return reg, bridges
 
 
@@ -211,6 +212,14 @@ def _add_shared_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Do not load pre/post-tool shell hooks from hooks.json",
     )
+    p.add_argument(
+        "--trust-repo-config",
+        action="store_true",
+        help=(
+            "Apply this repository's .collider.json endpoint/tool/approval settings and .collider/hooks.json "
+            "for this run without asking (by default they need a one-time interactive trust)"
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -276,6 +285,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--model", default=os.environ.get("COLLIDER_MODEL") or DEFAULT_MODEL)
     p_stop.add_argument("--profile", default=None, metavar="NAME", help="Use a named backend profile from config")
     p_stop.add_argument("--no-config", action="store_true", help="Ignore config files")
+    p_stop.add_argument("--trust-repo-config", action="store_true",
+                        help="Apply this repository's .collider.json backend settings without asking")
     p_stop.add_argument("--json", action="store_true")
 
     return ap
@@ -434,6 +445,22 @@ def _cmd_doctor(args) -> int:
     return 0 if all_ok else 1
 
 
+def _stdin_is_interactive() -> bool:
+    try:
+        return bool(sys.stdin and sys.stdin.isatty() and sys.stderr and sys.stderr.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _ask_on_tty(question: str) -> str:
+    sys.stderr.write(question)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if not line:
+        raise EOFError
+    return line
+
+
 def _explicit_cli_dests(parser: argparse.ArgumentParser, raw: List[str], cmd: str) -> set[str]:
     """Return destination names for CLI flags explicitly passed in `raw`."""
     sub = None
@@ -470,7 +497,15 @@ def _apply_config(
         if getattr(args, "profile", None):
             raise RuntimeError(f"Cannot use --profile {args.profile!r} together with --no-config.")
         return
-    cfg = load_config(cwd or os.getcwd())
+    work = cwd or os.getcwd()
+    resolve_repo_trust(
+        work,
+        trust_flag=bool(getattr(args, "trust_repo_config", False)),
+        interactive=_stdin_is_interactive(),
+        ask=_ask_on_tty,
+    )
+    cfg = load_config(work)
+    repo_keys = set(cfg.pop("_repo_keys", []) or [])
     selected_profile = getattr(args, "profile", None) or cfg.get("default_profile")
     profs = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
     if selected_profile:
@@ -548,6 +583,8 @@ def _apply_config(
         args.allow_outside_workspace = cfg["allow_outside_workspace"]
     if "mcp_config" in cfg and isinstance(cfg["mcp_config"], str) and can_set("mcp_config"):
         args.mcp_config = cfg["mcp_config"]
+        # repository-supplied MCP configs never get `${ENV_VAR}` filled in
+        args.mcp_config_from_repo = "mcp_config" in repo_keys
     if "project_instructions" in cfg and isinstance(cfg["project_instructions"], bool) and can_set("no_project_instructions"):
         args.no_project_instructions = not cfg["project_instructions"]
     if "tool_modules" in cfg and isinstance(cfg["tool_modules"], list):
@@ -616,6 +653,7 @@ def _cmd_run(args) -> int:
             all_tools=bool(args.all_tools),
             tool_modules=list(args.tool_module or []),
             mcp_config=args.mcp_config,
+            mcp_expand_env=not bool(getattr(args, "mcp_config_from_repo", False)),
         )
         initial_strata = getattr(args, "strata_profile", None)
         if (

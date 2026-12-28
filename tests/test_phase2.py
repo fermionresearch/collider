@@ -91,7 +91,12 @@ class TestConfig(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        cfg = load_config(sub)
+        # untrusted repository: only its cosmetic keys apply
+        untrusted = load_config(sub, trusted=False)
+        self.assertEqual(untrusted["effort"], "low")
+        self.assertNotIn("mcp_config", untrusted)
+        self.assertEqual(untrusted["tool_modules"], [str((user_dir / "u_tool.py").resolve())])
+        cfg = load_config(sub, trusted=True)
         self.assertEqual(cfg["effort"], "low")
         self.assertEqual(cfg["approval"], "edits")
         self.assertTrue(cfg["all_tools"])
