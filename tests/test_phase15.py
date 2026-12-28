@@ -20,6 +20,7 @@ from collider_cli.agent import (
 from collider_cli.client import ColliderClient
 from collider_cli.config import KNOWN_CONFIG_KEYS, PROFILE_KEYS
 from collider_cli.prompt import SLASH_COMMANDS, get_completions
+from collider_cli.tools import ToolRegistry, ToolSpec
 
 from test_agent_cli import ScriptedServer
 
@@ -250,6 +251,85 @@ class TestPhase15(unittest.TestCase):
         rows = [{"profile": "p1", "model": "m1", "status": "stop", "ttft_s": 1.0, "decode_tok_s": 50.0, "total_s": 2.0, "prompt_tokens": 10, "completion_tokens": 20, "vram_mib": 4096, "ram_avail_gib": 4.0, "content": "ok"}]
         self.assertIn("50.0 tok/s", format_bench_table(rows))
         self.assertIn("# Collider Model Benchmark", format_bench_report(rows, "hi", as_json=False))
+
+    def test_step_pacing_nudge_and_wide_context_trim_retention(self):
+        reg = ToolRegistry()
+        reg.register(ToolSpec(
+            name="read_file",
+            description="read",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda _a, _c: "ok",
+            read_only=True,
+        ))
+        client = ColliderClient(base_url="http://127.0.0.1:8081/v1", model="qwen4")
+        s128 = AgentSession(client, reg, max_steps=10, context_window=131072)
+        self.assertEqual(s128._default_keep_last_tools(), 10)
+        self.assertEqual(s128._trimmed_tool_chars(), 800)
+
+        # At 60% (step 6/10) with no edits, pacing nudge fires; suppressed if edits already landed.
+        note_mid = s128._step_pacing_note(6, [])
+        self.assertIsNotNone(note_mid)
+        self.assertIn("no file edits have been made yet", note_mid)
+        self.assertIsNone(s128._step_pacing_note(6, [{"path": "a.py"}]))
+
+        # At 85% (step 8/10), late pacing nudge fires even with edits.
+        note_late = s128._step_pacing_note(8, [{"path": "a.py"}])
+        self.assertIsNotNone(note_late)
+        self.assertIn("only 2 tool steps left", note_late)
+
+        # Plan mode stays quiet.
+        s128.plan_mode = True
+        self.assertIsNone(s128._step_pacing_note(6, []))
+        self.assertIsNone(s128._step_pacing_note(8, []))
+
+        # Wide-context trim preserves up to 10 recent tool outputs (vs 2 on <=32K).
+        s32 = AgentSession(client, reg, max_steps=10, context_window=32768)
+        self.assertEqual(s32._default_keep_last_tools(), 2)
+        for sess in (s128, s32):
+            for i in range(6):
+                sess.messages.append({"role": "tool", "tool_call_id": f"tc{i}", "name": "read_file", "content": "x" * 2000})
+        self.assertFalse(s128._trim_old_tool_outputs(), "128K keeps up to 10 tool outputs untouched")
+        self.assertTrue(s32._trim_old_tool_outputs(), "32K trims once >2 tool outputs accumulate")
+        self.assertTrue(any(str(m.get("content", "")).endswith(AgentSession.TRIMMED_NOTE) for m in s32.messages))
+
+    def test_one_shot_autosaves_session_when_hitting_step_limit(self):
+        from collider_cli.sessions import list_sessions
+
+        reg = ToolRegistry()
+        reg.register(ToolSpec(
+            name="read_file",
+            description="read",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda _a, _c: "file body",
+            read_only=True,
+        ))
+        replies = [
+            {"content": "", "tool_calls": [{"id": "c1", "name": "read_file", "arguments": "{}"}]},
+            {"content": "Summary of what I researched so far."},
+        ]
+        with tempfile.TemporaryDirectory() as td, ScriptedServer(replies) as srv:
+            fhome = Path(td) / "fhome"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            err = io.StringIO()
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"FERMION_HOME": str(fhome)}), \
+                 mock.patch("sys.stderr", err), \
+                 mock.patch("sys.stdout", out):
+                rc = run_agent_session(
+                    ColliderClient(base_url=srv.base_url),
+                    reg,
+                    cwd=str(ws),
+                    one_shot_prompt="research everything",
+                    max_steps=1,
+                    autosave=False,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("session saved:", err.getvalue())
+            self.assertIn("collider --resume", err.getvalue())
+            with mock.patch.dict(os.environ, {"FERMION_HOME": str(fhome)}):
+                saved = list_sessions(cwd=str(ws), limit=10)
+            self.assertEqual(len(saved), 1)
 
 
 if __name__ == "__main__":

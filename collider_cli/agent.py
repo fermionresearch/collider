@@ -1325,6 +1325,7 @@ class AgentSession:
         self.top_p: Optional[float] = None
         self.auto_compact_pct: Optional[float] = None
         self._tool_counts: Dict[str, int] = {}
+        self._hit_step_limit: bool = False
         self._undo_stack: List[List[Dict[str, Any]]] = []
         self._turn_history: List[Dict[str, Any]] = []
         self._pending_images: List[Tuple[Dict[str, Any], str]] = []
@@ -2381,20 +2382,39 @@ class AgentSession:
                         labels[str(tc_id)] = _summarize_tool_call(str(fn["name"]), fn.get("arguments"))
         return labels
 
-    def _trim_old_tool_outputs(self, keep_last: int = 2) -> bool:
+    def _default_keep_last_tools(self) -> int:
+        """Keep more recent tool outputs intact on wide-context models so files aren't re-read."""
+        ctx = self.context_window or 0
+        if ctx >= 96_000:
+            return 10
+        if ctx >= 60_000:
+            return 6
+        return 2
+
+    def _trimmed_tool_chars(self) -> int:
+        ctx = self.context_window or 0
+        if ctx >= 96_000:
+            return 800
+        if ctx >= 60_000:
+            return 600
+        return self.SHORT_TOOL_CHARS
+
+    def _trim_old_tool_outputs(self, keep_last: Optional[int] = None) -> bool:
         """Shorten the oldest tool outputs (all but the last few), keeping tool identity + head & tail."""
+        keep_n = self._default_keep_last_tools() if keep_last is None else max(0, int(keep_last))
+        keep_chars = self._trimmed_tool_chars()
         idx = [
             i for i, m in enumerate(self.messages)
             if m.get("role") == "tool"
-            and len(str(m.get("content") or "")) > self.SHORT_TOOL_CHARS + 120
+            and len(str(m.get("content") or "")) > keep_chars + 120
             and not str(m.get("content") or "").endswith(self.TRIMMED_NOTE)
         ]
-        if len(idx) <= keep_last:
+        if len(idx) <= keep_n:
             return False
         labels = self._tool_call_label_map()
-        head_n = self.SHORT_TOOL_CHARS // 2
-        tail_n = self.SHORT_TOOL_CHARS - head_n
-        for i in idx[: max(1, (len(idx) - keep_last + 1) // 2)]:
+        head_n = keep_chars // 2
+        tail_n = keep_chars - head_n
+        for i in idx[: max(1, (len(idx) - keep_n + 1) // 2)]:
             m = self.messages[i]
             c = str(m.get("content") or "")
             tc_lbl = labels.get(str(m.get("tool_call_id") or "")) or str(m.get("name") or "tool")
@@ -2430,6 +2450,9 @@ class AgentSession:
         changed = False
         while self._estimate_tokens() > target_tokens:
             if self._trim_old_tool_outputs():
+                changed = True
+                continue
+            if self._default_keep_last_tools() > 2 and self._trim_old_tool_outputs(keep_last=2):
                 changed = True
                 continue
             if self._drop_oldest_turn():
@@ -2705,6 +2728,27 @@ class AgentSession:
                 if entry.get("changes") is evicted:
                     entry["changes"] = []
 
+    def _step_pacing_note(self, step: int, turn_changes: Sequence[Dict[str, Any]]) -> Optional[str]:
+        """Return an ephemeral pacing nudge when a turn burns through most of its tool budget."""
+        if not self.tools_enabled or self.plan_mode or self.max_steps < 6:
+            return None
+        mid_step = max(4, int(self.max_steps * 0.6))
+        late_step = max(mid_step + 1, int(self.max_steps * 0.85))
+        rem = self.max_steps - step
+        if rem <= 0:
+            return None
+        if step == mid_step and not turn_changes:
+            return (
+                f"[Collider: step {step}/{self.max_steps} ({rem} tool steps left) and no file edits have been made yet. "
+                "Wrap up exploration and begin implementing and verifying now.]"
+            )
+        if step == late_step:
+            return (
+                f"[Collider: step {step}/{self.max_steps} — only {rem} tool steps left before summary wrap-up. "
+                "Finish edits and run verification now.]"
+            )
+        return None
+
     def _run_turn_loop(
         self,
         *,
@@ -2719,11 +2763,13 @@ class AgentSession:
         turn_changes: List[Dict[str, Any]],
         wrap_up: Optional[str],
     ) -> Dict[str, Any]:
+        self._hit_step_limit = False
         for step in range(self.max_steps + 1):
             if self.tools_enabled and self.registry is not None:
                 self.registry.refresh()
                 tools_schema = self._active_tool_schemas()
             if step == self.max_steps and wrap_up is None:
+                self._hit_step_limit = True
                 wrap_up = (f"[Collider: this turn has used its limit of {self.max_steps} tool steps. Do not call any "
                            "more tools. Tell the user what you did, what you found, and what is left to do.]")
                 err.write(_c(YELLOW, f"  [reached the limit of {self.max_steps} tool steps; asking for a summary]\n", _use_color(err)))
@@ -2833,6 +2879,10 @@ class AgentSession:
                 )
             if wrap_up:
                 extra_msgs.append({"role": "user", "content": wrap_up})
+            else:
+                pace_note = self._step_pacing_note(step, turn_changes)
+                if pace_note:
+                    extra_msgs.append({"role": "user", "content": pace_note})
             extra = extra_msgs or None
             spinner.start()
             try:
@@ -3620,6 +3670,19 @@ def run_agent_session(
     if one_shot_prompt is not None:
         try:
             session.run_turn(one_shot_prompt, interactive=False)
+            if session._hit_step_limit or autosave:
+                try:
+                    rec = session.save()
+                    print(
+                        _c(
+                            DIM,
+                            f"  [session saved: {rec['id']} — run `collider --resume {rec['id']}` to continue]",
+                            _use_color(sys.stderr),
+                        ),
+                        file=sys.stderr,
+                    )
+                except OSError:
+                    pass
             return 0
         except KeyboardInterrupt:
             print(file=sys.stderr)
