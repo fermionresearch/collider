@@ -692,9 +692,10 @@ if __name__ == "__main__":
 class TestPaste(unittest.TestCase):
     def test_multiline_paste_is_one_message(self):
         import pty, select as _sel
-        with ScriptedServer([{"content": "got it"}]) as srv:
+        with tempfile.TemporaryDirectory() as fermion_tmp, ScriptedServer([{"content": "got it"}]) as srv:
             pid, fd = pty.fork()
             if pid == 0:
+                os.environ["FERMION_HOME"] = fermion_tmp
                 os.execv(sys.executable, [sys.executable, "-c",
                          f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); from collider_cli.cli import main; "
                          f"sys.exit(main(['chat', '--no-autostart', '--base-url', {srv.base_url!r}]))"])
