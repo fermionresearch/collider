@@ -249,7 +249,15 @@ class ColliderClient:
         return h
 
     def _root_path(self, path: str) -> str:
-        return path if path.startswith("/") else "/" + path
+        """Path for a server-root route (`/api/status`, `/api/reset`, `/health`).
+
+        Keeps any proxy prefix from the base URL and drops only a trailing `/v1`,
+        so `http://host/proxy/v1` sends `/proxy/api/status` and `http://host/v1`
+        still sends `/api/status`. A prefix without `/v1` is kept whole.
+        """
+        clean = path if path.startswith("/") else "/" + path
+        root = self._prefix[:-3] if self._prefix.endswith("/v1") else self._prefix
+        return f"{root}{clean}"
 
     def _v1_path(self, suffix: str) -> str:
         clean = suffix if suffix.startswith("/") else "/" + suffix
@@ -1003,8 +1011,8 @@ def stop_local_server(
                     }
 
     if unload_ollama:
-        ps_info = client.get_json("/api/ps", timeout=1.0)
-        tags_info = None if isinstance(ps_info, dict) else client.get_json("/api/tags", timeout=1.0)
+        ps_info = client.get_json(client._root_path("/api/ps"), timeout=1.0)
+        tags_info = None if isinstance(ps_info, dict) else client.get_json(client._root_path("/api/tags"), timeout=1.0)
         if isinstance(ps_info, dict) or isinstance(tags_info, dict):
             targets: List[str] = []
             if isinstance(ps_info, dict) and isinstance(ps_info.get("models"), list):
@@ -1017,7 +1025,7 @@ def stop_local_server(
                 targets.append(client.model)
             unloaded: List[str] = []
             for mname in targets:
-                res = client.post_json("/api/generate", {"model": mname, "keep_alive": 0}, timeout=10.0)
+                res = client.post_json(client._root_path("/api/generate"), {"model": mname, "keep_alive": 0}, timeout=10.0)
                 if res is not None:
                     unloaded.append(mname)
             if unloaded:
@@ -1472,7 +1480,7 @@ def probe_local_profiles(
                 if saw_status:
                     kind = "llama-server"
             if kind == "server":
-                ps_info = c.get_json("/api/ps", timeout=timeout)
+                ps_info = c.get_json(c._root_path("/api/ps"), timeout=timeout)
                 if isinstance(ps_info, dict) and isinstance(ps_info.get("models"), list):
                     kind = "ollama"
                     for item in ps_info["models"]:

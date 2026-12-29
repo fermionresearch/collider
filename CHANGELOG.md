@@ -1,5 +1,11 @@
 # Changelog - Fermion Collider
 
+## 1.0.16 (unreleased)
+
+### Fixed
+
+- Behind a reverse proxy (for example llama-swap at `http://host/proxy/v1`), the native calls `/api/status`, `/api/reset` and `/api/warm_prefix` now keep the proxy prefix and go to `/proxy/api/...` instead of the proxy root. Before this, status and cache warming quietly fell back to `/v1/models`. Thanks [@stillnil](https://github.com/stillnil) (#7).
+
 ## 1.0.15
 
 Most of this release is the work of [@tysydenham](https://github.com/tysydenham) (#3, merged in #6). Thank you.
